@@ -225,7 +225,42 @@ impl Store {
 
     pub fn acknowledged(&mut self, id: &str) -> Result<()> {
         let tx = self.0.transaction()?;
+        // 取出这一批属于哪个房间，用于清掉已上报的汇总。
+        // summary 若每批都原样带上，服务端会把同一份在线采样重复插入
+        // （ll_online_samples 用 seq 主键，所以不会撞主键，只会越堆越多）。
+        let room: Option<String> = tx
+            .query_row("SELECT body FROM outbox WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .and_then(|body| body.get("room_id").and_then(|v| v.as_str()).map(str::to_string));
         tx.execute("UPDATE outbox SET sent=1, inflight=0 WHERE id=?1", [id])?;
+        if let Some(room) = room {
+            // 只清「已经上报过」的部分：watched/likes 是累计值，下一批带上更新的
+            // 值即可；online 是时间序列，已发送的采样点不必再发一次。
+            // SQLite 没有 jsonb_set，用 serde 改完再写回。
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT summary FROM session_summary WHERE room=?1",
+                    [&room],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = raw {
+                if let Ok(mut summary) =
+                    serde_json::from_str::<liveloom_contract::SessionSummary>(&raw)
+                {
+                    summary.watched = None;
+                    summary.likes = None;
+                    summary.online.clear();
+                    tx.execute(
+                        "UPDATE session_summary SET summary=?2 WHERE room=?1",
+                        params![room, serde_json::to_string(&summary)?],
+                    )?;
+                }
+            }
+        }
         tx.execute(
             "UPDATE recorder_status SET last_upload_ms=?1, upload_error=NULL WHERE singleton=1",
             [chrono::Utc::now().timestamp_millis()],

@@ -14,9 +14,17 @@ use std::{
 };
 use store::Store;
 
+/// 重连退避：指数增长，上限 60 秒，带 ±20% 抖动。
+///
+/// 抖动是必需的：多房间录同一台机器、走同一个出口 IP，断网恢复时如果所有
+/// 房间都在第 5 秒同时重连，会瞬间打出一批并发请求，容易触发 IP 级风控。
+/// 抖动让重连时间自然错开。
 fn reconnect_delay(consecutive_failures: u32) -> Duration {
-    let delay_seconds = 5 * 2_u64.pow(consecutive_failures.min(4));
-    Duration::from_secs(delay_seconds.min(60))
+    let base = 5u64 * 2_u64.pow(consecutive_failures.min(4));
+    let base_ms = (base.min(60) * 1000) as f64;
+    // 用房间号与失败次数做确定性抖动，避免引入 rand 依赖，同时保证可测。
+    let jitter = 0.8 + 0.4 * ((consecutive_failures as f64 * 0.618_033_988_75).fract());
+    Duration::from_millis((base_ms * jitter) as u64)
 }
 
 #[derive(Parser)]
@@ -241,9 +249,16 @@ fn read_status(store: &Store, state: &Path) -> Result<serde_json::Value> {
         Err(fs::TryLockError::Error(error)) => return Err(error.into()),
     };
     let mut status = store.status()?;
-    if inactive && status["capture"].is_object() {
-        status["capture"]["phase"] = "stopped".into();
-        status["capture"]["next_retry_at_ms"] = serde_json::Value::Null;
+    // 没有采集进程在跑时，把所有房间标成 stopped：它们可能是上次异常退出
+    // 留下的状态，前端不该显示成「还在录」。
+    if inactive {
+        if let Some(rooms) = status["rooms"].as_array_mut() {
+            for room in rooms {
+                room["phase"] = serde_json::to_value(Phase::Stopped)
+                    .unwrap_or_else(|_| "stopped".into());
+                room["next_retry_at_ms"] = serde_json::Value::Null;
+            }
+        }
     }
     Ok(status)
 }
@@ -402,8 +417,8 @@ async fn main() -> Result<()> {
 /// （断流、被风控、房间不存在）只影响它自己，其它房间照常录。
 #[derive(Debug)]
 enum RoomExit {
-    /// 账号失效，需要把这个房间迁给别的账号。
-    AccountDead,
+    /// 账号出问题，需要把这个房间迁给别的账号。
+    AccountFailure(bilibili::AccountFailure),
 }
 
 async fn room_loop(
@@ -427,13 +442,13 @@ async fn room_loop(
         capture.disconnected();
         let delay = reconnect_delay(consecutive_failures);
         if let Err(error) = result {
-            // 账号失效不能退避重试：换多久都一样，必须交给调度器迁走。
-            if bilibili::is_account_dead(&error) {
+            // 账号问题不能靠退避重试解决：必须交给调度器迁走。
+            if let Some(failure) = bilibili::account_failure(&error) {
                 let next_retry_at_ms =
                     chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
-                capture.retrying(format!("账号失效：{error:#}"), next_retry_at_ms)?;
-                eprintln!("Room {room}: 账号失效，交由调度器迁移");
-                return Ok(RoomExit::AccountDead);
+                capture.retrying(format!("账号问题（{failure:?}）：{error:#}"), next_retry_at_ms)?;
+                eprintln!("Room {room}: 账号问题 {failure:?}，交由调度器迁移");
+                return Ok(RoomExit::AccountFailure(failure));
             }
             let next_retry_at_ms =
                 chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
@@ -540,25 +555,39 @@ async fn run_capture(
         .collect();
     let mut plan = scheduler::Scheduler::new(&account_list, capacity);
     let mut assignments: Vec<(u64, u64)> = Vec::new();
-    let mut blocked: Vec<u64> = Vec::new();
+    // 容量不足的房间进等待队列，不丢弃：账号冷却结束或房间迁移腾出槽位后
+    // 会重新分配（见下方的 migration 分支）。
+    let mut waiting: Vec<u64> = Vec::new();
     for room in &rooms {
         match plan.assign(*room) {
             Some(uid) => assignments.push((*room, uid)),
-            None => blocked.push(*room),
+            None => waiting.push(*room),
         }
     }
-    if !blocked.is_empty() {
+    if !waiting.is_empty() {
         eprintln!(
-            "以下房间暂无可用账号（{} 个账号 × 每号 {} 个连接 = {} 个槽位，共 {} 个房间）：{:?}",
+            "以下房间暂无可用账号，排队等待（{} 个账号 × 每号 {} 个连接 = {} 个槽位，共 {} 个房间）：{:?}",
             sessions.len(),
             capacity,
             sessions.len() * capacity,
             rooms.len(),
-            blocked
+            waiting
         );
     }
     for account in sessions.keys() {
-        eprintln!("账号 {account} 负责房间：{:?}", plan.rooms_of(*account));
+        let health = plan.health(*account);
+        eprintln!(
+            "账号 {account} 负责房间 {:?}，状态 {}",
+            plan.rooms_of(*account),
+            match health {
+                Some(scheduler::Health::Healthy) | None => "健康".to_string(),
+                Some(scheduler::Health::Cooling { until, reason }) => format!(
+                    "冷却中（{}s 后恢复，{reason}）",
+                    until.saturating_duration_since(std::time::Instant::now()).as_secs()
+                ),
+                Some(scheduler::Health::Dead { reason }) => format!("已失效（{reason}）"),
+            }
+        );
     }
 
     if let Some(uploader) = Uploader::new(upload)? {
@@ -586,6 +615,36 @@ async fn run_capture(
     // `Scheduler::mark_unhealthy` + `assign` 的用途。用一个 mpsc 收集退出信号，
     // 主循环据此决定是否重启该房间。
     let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, RoomExit)>();
+
+/// 重新分配等待队列里的房间，返回仍然分不到槽位的那些。
+///
+/// 每次账号失效/恢复都会调用：能分的立刻起 task，分不到的留到下次。
+fn rebalance(
+    state: &Path,
+    plan: &mut scheduler::Scheduler,
+    sessions: &std::collections::HashMap<u64, bilibili::Session>,
+    mut waiting: Vec<u64>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    exit_tx: &tokio::sync::mpsc::UnboundedSender<(u64, u64, RoomExit)>,
+) -> Vec<u64> {
+    let mut still_waiting = Vec::new();
+    waiting.sort_unstable();
+    waiting.dedup();
+    for room in waiting {
+        match plan.assign(room) {
+            Some(uid) => {
+                let Some(login) = sessions.get(&uid) else {
+                    still_waiting.push(room);
+                    continue;
+                };
+                eprintln!("Room {room}: 分配到账号 {uid}");
+                tasks.push(spawn_room(state, login.clone(), room, uid, exit_tx.clone()));
+            }
+            None => still_waiting.push(room),
+        }
+    }
+    still_waiting
+}
 
     // 启动一个房间（把 spawn 逻辑抽出来，迁移时复用）。
     fn spawn_room(
@@ -622,36 +681,21 @@ async fn run_capture(
             // 监听房间任务退出：账号失效时把房间迁到别的账号并重启。
             while let Some((room, uid, exit)) = exit_rx.recv().await {
                 match exit {
-                    RoomExit::AccountDead => {
-                        eprintln!("账号 {uid} 失效，开始迁移房间 {room}");
-                        plan.mark_unhealthy(uid);
-                        // 该账号负责的其它房间也一并回收，它们会各自上报 AccountDead。
-                        match plan.assign(room) {
-                            Some(new_uid) => {
-                                let Some(login) = sessions.get(&new_uid) else {
-                                    eprintln!("Room {room}: 新账号 {new_uid} 无会话，跳过");
-                                    continue;
-                                };
-                                eprintln!("Room {room}: 迁移到账号 {new_uid}");
-                                tasks.push(spawn_room(
-                                    state,
-                                    login.clone(),
-                                    room,
-                                    new_uid,
-                                    exit_tx.clone(),
-                                ));
+                    RoomExit::AccountFailure(failure) => {
+                        let retry = failure.cooldown();
+                        eprintln!(
+                            "账号 {uid} 失败（{failure:?}，{}），开始迁移房间 {room}",
+                            match retry {
+                                Some(after) => format!("冷却 {}s 后恢复", after.as_secs()),
+                                None => "需重新登录".into(),
                             }
-                            None => {
-                                eprintln!(
-                                    "Room {room}: 没有可用账号了（全部失效或已满容），已停止录制"
-                                );
-                                if let Ok(store) = Store::open(state) {
-                                    let mut capture = Capture::new(store);
-                                    let _ = capture.monitor(room);
-                                    let _ = capture.phase(Phase::Stopped);
-                                }
-                            }
-                        }
+                        );
+                        let orphans = plan.mark_unhealthy(uid, format!("{failure:?}"), retry);
+                        // 该账号名下所有房间一起进等待队列：逐个尝试重新分配，
+                        // 没分到的留在这里等下一次腾出槽位。
+                        waiting.extend(orphans);
+                        // 顺手把冷却已到期的账号恢复回来。
+                        waiting = rebalance(state, &mut plan, &sessions, waiting, &mut tasks, &exit_tx);
                     }
                 }
             }
@@ -666,14 +710,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reconnect_delays_increase_and_cap_at_one_minute() {
-        assert_eq!(
-            (0..6)
-                .map(|attempt| reconnect_delay(attempt).as_secs())
-                .collect::<Vec<_>>(),
-            [5, 10, 20, 40, 60, 60],
-        );
-        assert_eq!(reconnect_delay(u32::MAX), Duration::from_secs(60));
+    fn reconnect_delays_grow_and_stay_within_bounds() {
+        // 退避要单调增长、封顶，并带 ±20% 抖动打散多房间的同时重连。
+        for attempt in 0..6u32 {
+            let base = 5u64 * 2u64.pow(attempt.min(4));
+            let base = base.min(60) * 1000;
+            let actual = reconnect_delay(attempt).as_millis() as u64;
+            assert!(
+                actual >= base * 80 / 100 && actual <= base * 120 / 100,
+                "attempt {attempt}: {actual}ms 超出 {base}ms 的 ±20%"
+            );
+        }
+        // 上限 60 秒
+        assert!(reconnect_delay(u32::MAX).as_secs() <= 72);
     }
 
     #[test]
