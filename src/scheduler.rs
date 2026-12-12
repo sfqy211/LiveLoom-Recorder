@@ -22,6 +22,7 @@
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// 单个 B 站账号同时可连的房间数上限。
 ///
@@ -56,19 +57,35 @@ pub struct Scheduler {
     assignments: HashMap<u64, u64>,
     /// 账号 uid → 当前已分配的房间
     load: BTreeMap<u64, Vec<u64>>,
-    /// 账号 uid → 是否可用（Cookie 有效且未被风控）
-    healthy: HashMap<u64, bool>,
+    /// 账号 uid → 健康状态
+    health: HashMap<u64, Health>,
+}
+
+/// 账号健康状态。
+///
+/// `-352` 这类风控往往是临时的，永久判死会让账号再也回不来；`-101`
+/// （未登录）才是真的需要重新扫码。分三态是为了在「别浪费一个还能用的号」
+/// 与「别拿过期 Cookie 反复撞墙」之间取得平衡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    Healthy,
+    /// 风控冷却中：到点自动恢复。冷却期内不分配新房间。
+    Cooling {
+        until: std::time::Instant,
+        reason: String,
+    },
+    /// Cookie 失效，只能人工重新登录。
+    Dead { reason: String },
 }
 
 impl Scheduler {
     pub fn new(accounts: &[Account], capacity: usize) -> Self {
         let capacity = capacity.max(1);
-        let healthy = accounts.iter().map(|a| (a.uid, true)).collect();
         Self {
             capacity,
             assignments: HashMap::new(),
             load: accounts.iter().map(|a| (a.uid, Vec::new())).collect(),
-            healthy,
+            health: accounts.iter().map(|a| (a.uid, Health::Healthy)).collect(),
         }
     }
 
@@ -95,16 +112,23 @@ impl Scheduler {
     fn pick_account(&self) -> Option<u64> {
         self.load
             .iter()
-            .filter(|(uid, rooms)| {
-                self.healthy.get(*uid).copied().unwrap_or(false) && rooms.len() < self.capacity
-            })
+            .filter(|(uid, rooms)| self.is_healthy_now(**uid) && rooms.len() < self.capacity)
             .min_by_key(|(uid, rooms)| (rooms.len(), **uid))
             .map(|(uid, _)| *uid)
     }
 
+    /// 是否当前可用：健康，或冷却期已过。
+    fn is_healthy_now(&self, uid: u64) -> bool {
+        match self.health.get(&uid) {
+            Some(Health::Healthy) => true,
+            // 冷却到点自动恢复：这里只是判读，不改状态（&self）。
+            Some(Health::Cooling { until, .. }) => std::time::Instant::now() >= *until,
+            Some(Health::Dead { .. }) | None => false,
+        }
+    }
+
     fn is_available(&self, uid: u64) -> bool {
-        self.healthy.get(&uid).copied().unwrap_or(false)
-            && self.load.get(&uid).map_or(0, Vec::len) <= self.capacity
+        self.is_healthy_now(uid) && self.load.get(&uid).map_or(0, Vec::len) <= self.capacity
     }
 
     fn unassign(&mut self, room: u64) {
@@ -115,14 +139,29 @@ impl Scheduler {
         }
     }
 
-    /// 标记账号失效。它名下的房间会从绑定表移除，等待下次 [`Self::assign`]。
-    pub fn mark_unhealthy(&mut self, uid: u64) -> Vec<u64> {
-        self.healthy.insert(uid, false);
+    /// 标记账号失效，交出它名下的房间。
+    ///
+    /// `retry_after` 为 `Some(时长)` 表示临时风控（冷却后自动恢复），
+    /// `None` 表示 Cookie 已失效（只能人工重新登录）。
+    pub fn mark_unhealthy(&mut self, uid: u64, reason: String, retry_after: Option<Duration>) -> Vec<u64> {
+        let health = match retry_after {
+            Some(after) => Health::Cooling {
+                until: std::time::Instant::now() + after,
+                reason,
+            },
+            None => Health::Dead { reason },
+        };
+        self.health.insert(uid, health);
         let orphans = self.load.get_mut(&uid).map(std::mem::take).unwrap_or_default();
         for room in &orphans {
             self.assignments.remove(room);
         }
         orphans
+    }
+
+    /// 某个账号当前状态（供日志与状态查询）。
+    pub fn health(&self, uid: u64) -> Option<&Health> {
+        self.health.get(&uid)
     }
 
     /// 某账号当前负责的房间。
@@ -254,7 +293,7 @@ mod tests {
         assert_eq!(s.assign(101), Some(2));
 
         // 账号 1 失效：它名下的 100 应被交出。
-        let orphans = s.mark_unhealthy(1);
+        let orphans = s.mark_unhealthy(1, "test".into(), None);
         assert_eq!(orphans, vec![100]);
         assert!(!s.assignments.contains_key(&100));
 
@@ -263,7 +302,7 @@ mod tests {
         let mut s = Scheduler::new(&acc, 2);
         s.assign(100);
         s.assign(101);
-        s.mark_unhealthy(1);
+        s.mark_unhealthy(1, "test".into(), None);
         assert_eq!(s.assign(100), Some(2));
         assert_eq!(s.assign(101), Some(2));
         assert_eq!(s.rooms_of(2).len(), 2);
@@ -273,7 +312,7 @@ mod tests {
     fn unhealthy_account_is_never_picked() {
         let acc = accounts(&[1, 2]);
         let mut s = Scheduler::new(&acc, 5);
-        s.mark_unhealthy(1);
+        s.mark_unhealthy(1, "test".into(), None);
         for room in 100..104 {
             assert_eq!(s.assign(room), Some(2));
         }
@@ -283,7 +322,7 @@ mod tests {
     fn all_accounts_dead_leaves_rooms_unassigned() {
         let acc = accounts(&[1]);
         let mut s = Scheduler::new(&acc, 5);
-        s.mark_unhealthy(1);
+        s.mark_unhealthy(1, "test".into(), None);
         assert_eq!(s.assign(100), None);
         assert_eq!(s.unassigned(&[100]), vec![100]);
     }
