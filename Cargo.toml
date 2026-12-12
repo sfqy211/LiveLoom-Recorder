@@ -1,0 +1,35 @@
+[package]
+name = "liveloom-recorder"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "LiveLoom Recorder：B 站直播文本采集节点"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/sfqy211/LiveLoom-Recorder"
+homepage = "https://github.com/sfqy211/LiveLoom-Recorder#readme"
+readme = "README.md"
+
+[[bin]]
+name = "liveloom-recorder"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive", "env"] }
+danmaku-kit = { version = "=0.1.1", features = ["bili-api"] }
+futures-util = "0.3"
+image = "0.25"
+liveloom-contract = "=0.1.0"
+md-5 = "0.10"
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

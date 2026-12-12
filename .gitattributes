@@ -1,0 +1,31 @@
+# ─────────────────────────────────────────────────────────────
+# 行尾统一为 LF
+#
+# 与 DanmakuKit、LiveLoom-Web、DeskRadio 共用同一份规则。
+# ─────────────────────────────────────────────────────────────
+
+* text=auto eol=lf
+
+*.rs         text eol=lf
+*.toml       text eol=lf
+*.json       text eol=lf
+*.md         text eol=lf
+*.txt        text eol=lf
+*.yml        text eol=lf
+*.yaml       text eol=lf
+*.sh         text eol=lf
+*.py         text eol=lf
+*.lock       text eol=lf
+Dockerfile   text eol=lf
+.gitignore   text eol=lf
+.gitattributes text eol=lf
+
+*.png      binary
+*.jpg      binary
+*.ico      binary
+*.zip      binary
+*.gz       binary
+*.tar      binary
+*.tgz      binary
+*.db       binary
+*.sqlite3  binary

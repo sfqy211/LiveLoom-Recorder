@@ -1,0 +1,20 @@
+node_modules/
+dist/
+build/
+target/
+.env
+.env.*
+.DS_Store
+
+# 录制状态目录里含 B 站 Cookie 与登录凭据，绝不入库。
+recorder-data/
+recorder-data*/
+acc-*/
+run-*/
+bili-cookie.txt
+cookie.txt
+login-qr.png
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+__pycache__/

@@ -1,0 +1,9 @@
+{"type":"room","streamer_uid":"42","room_id":"1001","streamer_name":"测试主播","title":"离线验收直播","live_start_ms":1800000000000}
+{"type":"connected","at_ms":1800000001000}
+{"type":"command","at_ms":1800000001200,"command":{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1800000001123,900000000001,0,"",0,0,0,"",0,{},{}],"第一条弹幕",[9001,"测试观众"]]}}
+{"type":"heartbeat","at_ms":1800000031000}
+{"type":"disconnected"}
+{"type":"connected","at_ms":1800000061000}
+{"type":"command","at_ms":1800000061300,"command":{"cmd":"DANMU_MSG:4:0","info":[[0,1,25,16777215,1800000061234,900000000002],"第二条弹幕",[9002,"测试观众"]]}}
+{"type":"heartbeat","at_ms":1800000091000}
+{"type":"disconnected"}
