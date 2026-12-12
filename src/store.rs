@@ -26,22 +26,42 @@ impl Store {
              );
              CREATE INDEX IF NOT EXISTS observations_room ON observations(held,room,id);
              CREATE TABLE IF NOT EXISTS outbox (
-                id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+                id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+                -- 1 表示正在发送中。多房间并发上传时同一批不能被重复取走，
+                -- 但也不能因此阻塞其它房间的批次生成。
+                inflight INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS anchors (
                 room TEXT PRIMARY KEY, anchor INTEGER, stopped INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS recorder_status (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                capture TEXT, last_upload_ms INTEGER, upload_error TEXT
+                last_upload_ms INTEGER, upload_error TEXT
              );
              INSERT OR IGNORE INTO recorder_status(singleton) VALUES (1);
+             -- 每个房间独立的采集状态：多房间并发时不能共用一行。
+             CREATE TABLE IF NOT EXISTS capture_status (
+                room TEXT PRIMARY KEY, status TEXT NOT NULL
+             );
              -- 场次汇总：状态类数据的最终值与房间变更记录。
              -- 与 observations 分开：这些是「整场一个值」，不随事件队列消费。
              CREATE TABLE IF NOT EXISTS session_summary (
                 room TEXT PRIMARY KEY, summary TEXT NOT NULL
              );",
         )?;
+        // 老库的 outbox 没有 inflight 列。SQLite 不支持 ADD COLUMN IF NOT EXISTS，
+        // 只能先查 PRAGMA 再决定是否加。
+        let has_inflight = db
+            .prepare("PRAGMA table_info(outbox)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "inflight");
+        if !has_inflight {
+            db.execute(
+                "ALTER TABLE outbox ADD COLUMN inflight INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -117,20 +137,30 @@ impl Store {
     }
 
     // Allocate the UUID, freeze its body, and consume observations atomically, before HTTP.
+    /// 取下一批待发送的数据。
+    ///
+    /// 多房间并发录制时同一批可能被重复取走，用 `inflight` 标记避免：
+    /// - 上一轮发送失败留下的批次（`inflight=0`）优先重发，保证顺序；
+    /// - 同时允许为**其它房间**生成新批次，不能因为某个房间有在途批次就
+    ///   把整条上传流水堵住。
     pub fn next_batch(&mut self) -> Result<Option<(String, String)>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx
+        // 先看重发队列里有没有没人取的批次。
+        let retry: Option<(String, String)> = tx
             .query_row(
-                "SELECT id,body FROM outbox WHERE sent=0 ORDER BY rowid LIMIT 1",
+                "SELECT id,body FROM outbox WHERE sent=0 AND inflight=0 ORDER BY rowid LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if existing.is_some() {
-            return Ok(existing);
+        if let Some((id, body)) = retry.as_ref() {
+            tx.execute("UPDATE outbox SET inflight=1 WHERE id=?1", [id])?;
+            tx.commit()?;
+            return Ok(Some((id.clone(), body.clone())));
         }
+        // 所有待发批次都在途：可能还有别的房间的事件可以打包，继续往下面走。
         let room_json: Option<String> = tx
             .query_row(
                 "SELECT room FROM observations WHERE held=0 ORDER BY id LIMIT 1",
@@ -186,7 +216,7 @@ impl Store {
         let id = batch.batch_id.to_string();
         let body = serde_json::to_string(&batch)?;
         tx.execute(
-            "INSERT INTO outbox(id,body) VALUES(?1,?2)",
+            "INSERT INTO outbox(id,body,inflight) VALUES(?1,?2,1)",
             params![id, body],
         )?;
         tx.commit()?;
@@ -195,7 +225,7 @@ impl Store {
 
     pub fn acknowledged(&mut self, id: &str) -> Result<()> {
         let tx = self.0.transaction()?;
-        tx.execute("UPDATE outbox SET sent=1 WHERE id=?1", [id])?;
+        tx.execute("UPDATE outbox SET sent=1, inflight=0 WHERE id=?1", [id])?;
         tx.execute(
             "UPDATE recorder_status SET last_upload_ms=?1, upload_error=NULL WHERE singleton=1",
             [chrono::Utc::now().timestamp_millis()],
@@ -212,17 +242,33 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_capture_status(&self, status: &impl Serialize) -> Result<()> {
+    /// 写入某房间的采集状态。多房间各自一行，互不覆盖。
+    pub fn save_capture_status(&self, room: &str, status: &impl Serialize) -> Result<()> {
         self.0.execute(
-            "UPDATE recorder_status SET capture=?1 WHERE singleton=1",
-            [serde_json::to_string(status)?],
+            "INSERT INTO capture_status(room,status) VALUES(?1,?2)
+             ON CONFLICT(room) DO UPDATE SET status=excluded.status",
+            params![room, serde_json::to_string(status)?],
         )?;
+        Ok(())
+    }
+
+    /// 清除某房间的采集状态（收到下播时调用）。
+    pub fn clear_capture_status(&self, room: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM capture_status WHERE room=?1", [room])?;
+        Ok(())
+    }
+
+    /// 清掉所有在途标记。上传循环异常退出时调用，让批次能重新取走。
+    pub fn release_inflight(&self) -> Result<()> {
+        self.0
+            .execute("UPDATE outbox SET inflight=0 WHERE sent=0", [])?;
         Ok(())
     }
 
     pub fn rejected(&self, id: &str, status: u16) -> Result<()> {
         self.0.execute(
-            "UPDATE outbox SET sent=?2 WHERE id=?1",
+            "UPDATE outbox SET sent=?2, inflight=0 WHERE id=?1",
             params![id, -i64::from(status)],
         )?;
         Ok(())
@@ -230,23 +276,34 @@ impl Store {
 
     pub fn status(&self) -> Result<serde_json::Value> {
         let count = |sql| self.0.query_row(sql, [], |r| r.get::<_, i64>(0));
-        let (capture, last_upload_ms, upload_error): (Option<String>, Option<i64>, Option<String>) =
-            self.0.query_row(
-                "SELECT capture, last_upload_ms, upload_error FROM recorder_status WHERE singleton=1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-        let capture = capture
-            .as_deref()
-            .map(serde_json::from_str::<serde_json::Value>)
-            .transpose()?;
+        let (last_upload_ms, upload_error): (Option<i64>, Option<String>) = self.0.query_row(
+            "SELECT last_upload_ms, upload_error FROM recorder_status WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // 每个房间一份状态，前端按 room 展示。
+        let mut rooms = Vec::new();
+        {
+            let mut q = self.0.prepare("SELECT room, status FROM capture_status ORDER BY room")?;
+            let rows = q.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (room, raw) = row?;
+                let mut status: serde_json::Value = serde_json::from_str(&raw)?;
+                if let Some(obj) = status.as_object_mut() {
+                    obj.insert("room_id".into(), serde_json::Value::String(room));
+                }
+                rooms.push(status);
+            }
+        }
         Ok(serde_json::json!({
             "queued_observations": count("SELECT COUNT(*) FROM observations WHERE held=0")?,
             "unresolved_observations": count("SELECT COUNT(*) FROM observations WHERE held=1")?,
             "pending_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0")?,
             "rejected_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0")?,
             "sent_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1")?,
-            "capture": capture,
+            "rooms": rooms,
             "last_upload_ms": last_upload_ms,
             "upload_error": upload_error,
         }))
@@ -302,8 +359,55 @@ mod tests {
             .collect();
         assert_eq!(texts, ["第一条", "冲突文本"]);
         assert!(batch.events.iter().all(|event| event.id == "7300000000001"));
+        // 重启后这一批仍是 pending，但已标记 inflight：不应被重复取走，
+        // 否则上传会重复发送同一批。
         let mut restarted = Store::open(dir.path())?;
+        assert_eq!(restarted.next_batch()?, None);
+        // 释放在途标记后（上一个进程发送失败/崩溃的恢复路径）才能重发。
+        restarted.release_inflight()?;
         assert_eq!(restarted.next_batch()?, Some((id, body)));
+        Ok(())
+    }
+
+    /// 多房间并发录制时，批次必须按房间分组。
+    ///
+    /// 服务端用 (streamer_uid, live_start_ms) 算 session_id，把两个房间的事件
+    /// 混进同一批会让其中一个房间的数据落到错误的场次上。
+    #[test]
+    fn batches_are_grouped_by_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let room_a = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播A".into(),
+            title: "A".into(),
+            live_start_ms: Some(1_800_000_000_000),
+        };
+        let room_b = Room {
+            room_id: "1002".into(),
+            streamer_uid: "43".into(),
+            streamer_name: "主播B".into(),
+            title: "B".into(),
+            live_start_ms: Some(1_800_000_100_000),
+        };
+        // 交替写入两个房间的事件
+        store.record(&room_a, false, Item::Event(event(1, "A1")))?;
+        store.record(&room_b, false, Item::Event(event(2, "B1")))?;
+        store.record(&room_a, false, Item::Event(event(3, "A2")))?;
+
+        // 第一批只应包含房间 A 的两条
+        let (_, body) = store.next_batch()?.expect("first batch");
+        let batch: Batch = serde_json::from_str(&body)?;
+        assert_eq!(batch.room_id, "1001");
+        assert_eq!(batch.events.len(), 2);
+        assert!(batch.events.iter().all(|e| e.content.starts_with('A')));
+
+        // 第二批是房间 B
+        let (_, body) = store.next_batch()?.expect("second batch");
+        let batch: Batch = serde_json::from_str(&body)?;
+        assert_eq!(batch.room_id, "1002");
+        assert_eq!(batch.events.len(), 1);
         Ok(())
     }
 }

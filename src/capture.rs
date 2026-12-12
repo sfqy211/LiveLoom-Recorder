@@ -101,7 +101,8 @@ impl Capture {
             if matches!(phase, Phase::Connected | Phase::WaitingForLive) {
                 status.last_error = None;
             }
-            self.store.save_capture_status(status)?;
+            let room = status.room_id.clone();
+            self.store.save_capture_status(&room, status)?;
         }
         Ok(())
     }
@@ -111,7 +112,8 @@ impl Capture {
             status.phase = Phase::Retrying;
             status.last_error = Some(error);
             status.next_retry_at_ms = Some(at_ms);
-            self.store.save_capture_status(status)?;
+            let room = status.room_id.clone();
+            self.store.save_capture_status(&room, status)?;
         }
         Ok(())
     }
@@ -258,14 +260,16 @@ impl Capture {
                     if let Some(status) = &mut self.status {
                         status.phase = Phase::Connected;
                         status.last_error = None;
-                        self.store.save_capture_status(status)?;
+                        let room = status.room_id.clone();
+                        self.store.save_capture_status(&room, status)?;
                     }
                 }
                 ParsedPacket::HeartbeatReply(_) if self.authenticated => {
                     self.heartbeat_count += 1;
                     if let Some(status) = &mut self.status {
                         status.last_heartbeat_ms = Some(at_ms);
-                        self.store.save_capture_status(status)?;
+                        let room = status.room_id.clone();
+                        self.store.save_capture_status(&room, status)?;
                     }
                 }
                 ParsedPacket::Command(cmd) if self.authenticated => {
@@ -282,10 +286,18 @@ impl Capture {
                                 .set_anchor(&room.room_id, room.live_start_ms, true)?;
                         // 下播是本场终点：汇总随最后一批发出（见 next_batch）。
                         // 清空放到下一场 LIVE，避免在途批次丢掉数据。
+                        // 采集状态保留，前端能看到「已结束」。
                     } else if typ == "LIVE" {
-                        // 新一场开始：清掉上一场残留的汇总。
+                        // 新一场开始：清掉上一场残留的汇总与采集状态。
                         let key = room.room_id.clone();
                         self.store.take_summary(&key)?;
+                        self.store.clear_capture_status(&key)?;
+                        if let Some(status) = &mut self.status {
+                            status.phase = Phase::Connected;
+                            status.last_error = None;
+                            let key = status.room_id.clone();
+                            self.store.save_capture_status(&key, status)?;
+                        }
                         let anchor = cmd
                             .get("live_time")
                             .and_then(number)
