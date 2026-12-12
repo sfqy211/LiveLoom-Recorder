@@ -2,7 +2,6 @@ use crate::store::{Item, Store};
 use anyhow::{anyhow, ensure, Context, Result};
 use danmaku_kit::protocol::{self, ParsedPacket};
 use danmaku_kit::timeline as kit_timeline;
-use danmaku_kit::DanmakuEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -24,33 +23,19 @@ pub fn number(value: &Value) -> Option<i64> {
     value.as_i64().or_else(|| value.as_str()?.parse().ok())
 }
 
-/// 归档只收 id 与时间都来自 B 站 payload 的事件。
+/// 解析一条原始命令，返回可归档事件（带时间来源）。
 ///
-/// 归档的唯一真相是「场次 ID + 官方时间」。多节点录制同一场时，`id` 是云端
-/// 去重主键、`timestamp` 是共享时间轴，两者都必须由 B 站下发的字段决定，
-/// 不能依赖「本机何时收到」。内核里目前有几类事件不满足：
+/// 准入规则由共享内核的 `danmaku_kit::archive` 统一维护，Recorder 不再自带
+/// 白名单：只有 payload 里真有 B 站服务端时间戳的事件才进归档。多节点录制
+/// 同一场时，事件 id 与时间必须由 B 站下发字段决定，不能依赖「本机何时收到」。
 ///
-/// - `live` / `preparing`：id 末尾带 `subsec_nanos`，每个节点都不同。
-/// - `SEND_GIFT_V2` 解析出的 `gift`：id 是 `Uuid::new_v4()`。
-/// - 房间统计类（`online` / `likes` / `watched` / `roomMeta` 等）：payload 里
-///   没有时间字段，时间取 `system_unix_now()`。
-///
-/// 这些事件只在客户端本地解析展示，不进归档。
-const ARCHIVE_EVENT_TYPES: [&str; 6] = ["danmaku", "gift", "entry", "superChat", "guard", "like"];
-
-/// 解析一条原始命令。
-///
-/// 这里不自建解析器：归档事件就是客户端 `danmaku-received` 里那一个
-/// [`DanmakuEvent`]，字段名、事件类型、时间单位全部来自共享内核，网页端拿到的
-/// 就是客户端看到的消息。
-fn events(room_id: &str, cmd: &Value) -> Vec<DanmakuEvent> {
+/// 缺时间字段的事件（目前只有 `PREPARING` 可能）标为 `LocalFallback`，
+/// 由调用方借用邻近的服务端事件时间，见 [`capture::borrow_pending_time`]。
+fn events(room_id: &str, cmd: &Value) -> Vec<danmaku_kit::time::TimedEvent> {
     let Ok(room_id) = room_id.parse::<u64>() else {
         return Vec::new();
     };
-    protocol::parse_danmaku_events(cmd, room_id)
-        .into_iter()
-        .filter(|event| ARCHIVE_EVENT_TYPES.contains(&event.event_type.as_str()))
-        .collect()
+    protocol::parse_timed_events(cmd, room_id)
 }
 
 pub struct Capture {
@@ -59,6 +44,8 @@ pub struct Capture {
     pub refresh_metadata: bool,
     room: Option<Room>,
     held: bool,
+    /// 最近一条带服务端时间的事件的 Unix 秒，用于给缺时间的事件借用。
+    last_server_ts: Option<i64>,
     authenticated: bool,
     status: Option<CaptureStatus>,
 }
@@ -88,6 +75,7 @@ impl Capture {
             store,
             room: None,
             held: true,
+            last_server_ts: None,
             authenticated: false,
             heartbeat_count: 0,
             refresh_metadata: false,
@@ -152,6 +140,102 @@ impl Capture {
         self.authenticated
     }
 
+    /// 从原始命令里提取场次汇总项并落库。
+    ///
+    /// 这些数据在 B 站 payload 里没有时间字段，不能进事件表；但它们是
+    /// 「整场一个值」，每次覆盖即可。
+    ///
+    /// - `WATCHED_CHANGE` / `LIKE_INFO_V3_UPDATE`：累计值，保留最后一次
+    /// - `ONLINE_RANK_COUNT`：时间序列，时间借用最近一条服务端事件
+    /// - `ROOM_CHANGE`：标题/分区变更，按发生顺序追加
+    fn capture_summary(&mut self, room_key: &str, cmd: &Value) -> Result<()> {
+        use liveloom_contract::{OnlineSample, RoomChange};
+
+        let typ = cmd
+            .get("cmd")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap();
+        let mut summary = self.store.summary(room_key)?;
+        let mut touched = false;
+
+        match typ {
+            "WATCHED_CHANGE" => {
+                if let Some(num) = cmd
+                    .get("data")
+                    .and_then(|d| d.get("num"))
+                    .and_then(|v| v.as_u64())
+                {
+                    summary.watched = Some(num);
+                    touched = true;
+                }
+            }
+            "LIKE_INFO_V3_UPDATE" => {
+                if let Some(likes) = cmd
+                    .get("data")
+                    .and_then(|d| d.get("click_count"))
+                    .and_then(|v| v.as_u64())
+                {
+                    summary.likes = Some(likes);
+                    touched = true;
+                }
+            }
+            "ONLINE_RANK_COUNT" => {
+                let data = cmd.get("data");
+                let online = data
+                    .and_then(|d| d.get("online_count"))
+                    .and_then(|v| v.as_u64());
+                let count = data.and_then(|d| d.get("count")).and_then(|v| v.as_u64());
+                // 时间借用最近一条服务端事件；还没有锚点时跳过，
+                // 避免把本机时钟混进时间轴。
+                if let (Some(online), Some(count), Some(anchor)) =
+                    (online, count, self.last_server_ts)
+                {
+                    summary.online.push(OnlineSample {
+                        at_ms: anchor.saturating_mul(1000),
+                        online,
+                        count,
+                    });
+                    touched = true;
+                }
+            }
+            "ROOM_CHANGE" => {
+                let Some(data) = cmd.get("data") else {
+                    return Ok(());
+                };
+                let title = data.get("title").and_then(Value::as_str).unwrap_or("");
+                let area_id = data.get("area_id").and_then(|v| v.as_u64());
+                // 只在标题或分区真的变了时记一笔：B 站会重复下发相同内容。
+                let last = summary.room_changes.last();
+                let changed = match last {
+                    None => true,
+                    Some(prev) => prev.title != title || prev.area_id != area_id,
+                };
+                if changed && !title.is_empty() {
+                    summary.room_changes.push(RoomChange {
+                        title: title.to_string(),
+                        area: data.get("area_name").and_then(Value::as_str).map(str::to_string),
+                        parent_area: data
+                            .get("parent_area_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        area_id,
+                        parent_area_id: data.get("parent_area_id").and_then(|v| v.as_u64()),
+                    });
+                    touched = true;
+                }
+            }
+            _ => {}
+        }
+
+        if touched {
+            self.store.save_summary(room_key, &summary)?;
+        }
+        Ok(())
+    }
+
     pub fn frame(&mut self, bytes: &[u8], at_ms: i64) -> Result<()> {
         // `at_ms` 只用于状态展示与重试计时，不参与归档：归档时间一律取
         // B 站 payload 里的 `timestamp`，各节点才对得上同一条时间轴。
@@ -196,7 +280,12 @@ impl Capture {
                         self.held =
                             self.store
                                 .set_anchor(&room.room_id, room.live_start_ms, true)?;
+                        // 下播是本场终点：汇总随最后一批发出（见 next_batch）。
+                        // 清空放到下一场 LIVE，避免在途批次丢掉数据。
                     } else if typ == "LIVE" {
+                        // 新一场开始：清掉上一场残留的汇总。
+                        let key = room.room_id.clone();
+                        self.store.take_summary(&key)?;
                         let anchor = cmd
                             .get("live_time")
                             .and_then(number)
@@ -207,13 +296,25 @@ impl Capture {
                     }
                     // 归档内容与客户端同源：共享解析器认得的事件原样收下，
                     // 网页端时间线里出现的就是客户端界面里出现的那些消息。
-                    for event in events(&room.room_id, &cmd) {
-                        let event_ts_ms = kit_timeline::secs_to_millis(event.timestamp as i64)
+                    //
+                    // 缺服务端时间的事件（目前只有下播可能）借用「最近一条服务端
+                    // 事件的时间」，而不是本机时钟：各节点时区与时钟同步都不受控，
+                    // 用本机会让同一场直播在不同节点上得到不同的下播时间。
+                    let mut parsed = events(&room.room_id, &cmd);
+                    danmaku_kit::time::borrow_time(&mut parsed, self.last_server_ts);
+                    for timed in parsed {
+                        let event_ts_ms = kit_timeline::secs_to_millis(timed.event.timestamp as i64)
                             .unwrap_or(room.live_start_ms.unwrap_or_default());
+                        if timed.source == danmaku_kit::time::TimeSource::Server {
+                            self.last_server_ts = Some(timed.event.timestamp as i64);
+                        }
                         let held = self.held
                             || room.live_start_ms.is_some_and(|start| event_ts_ms < start);
-                        self.store.record(room, held, Item::Event(event))?;
+                        self.store.record(room, held, Item::Event(timed))?;
                     }
+                    // 状态类数据不进事件流：它们没有服务端时间，属于「整场一个值」。
+                    let room_key = room.room_id.clone();
+                    self.capture_summary(&room_key, &cmd)?;
                 }
                 _ => {}
             }
@@ -301,7 +402,9 @@ mod tests {
         });
         let parsed = events("1001", &command);
         assert_eq!(parsed.len(), 1);
-        let event = &parsed[0];
+        let timed = &parsed[0];
+        assert_eq!(timed.source, danmaku_kit::time::TimeSource::Server);
+        let event = &timed.event;
         // 共享契约的时间单位是秒；毫秒由 secs_to_millis 派生，供排序使用。
         assert_eq!(event.timestamp, 1_800_000_061);
         assert_eq!(
@@ -315,20 +418,26 @@ mod tests {
         assert_eq!(event.uid, 9001);
     }
 
-    /// 只有 id 与时间都由 payload 决定的事件才进归档。
+    /// 归档只收服务端时间；房间状态快照类事件不进事件流。
     ///
-    /// `live` 的 id 带本机纳秒、房间统计类的 payload 没有时间字段，两者都会让
-    /// 两个节点录同一场时产生不同 id 或不同时间。
+    /// 在线人数、点赞数、看过人数的 payload 里没有任何时间字段，本机收到的时刻
+    /// 在各节点上都不同，因此不进事件表，改由场次汇总取最终值。
     #[test]
-    fn archive_skips_events_with_local_id_or_time() {
-        let live = serde_json::json!({"cmd": "LIVE", "live_time": 1_800_000_000u64});
-        assert!(events("1001", &live).is_empty(), "开播事件 id 带本机纳秒");
-
+    fn archive_skips_events_without_server_time() {
         let online = serde_json::json!({"cmd": "ONLINE_RANK_COUNT", "data": {"count": 5}});
         assert!(
             events("1001", &online).is_empty(),
             "房间统计事件没有 payload 时间"
         );
+
+        for command in [
+            serde_json::json!({"cmd": "LIKE_INFO_V3_UPDATE", "data": {"click_count": 300}}),
+            serde_json::json!({"cmd": "WATCHED_CHANGE", "data": {"num": 4000}}),
+            serde_json::json!({"cmd": "WARNING", "msg": "警告", "roomid": 1001}),
+            serde_json::json!({"cmd": "ROOM_CHANGE", "data": {"title": "新标题"}}),
+        ] {
+            assert!(events("1001", &command).is_empty());
+        }
 
         // 进场事件的 id 完全由 room/uid/timestamp 组成，两个节点会得到同一个值。
         let entry = serde_json::json!({
@@ -338,7 +447,102 @@ mod tests {
         });
         let parsed = events("1001", &entry);
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].id, "interact-1001-42-1800000002");
+        assert_eq!(parsed[0].source, danmaku_kit::time::TimeSource::Server);
+        assert_eq!(parsed[0].event.id, "interact-1001-42-1800000002");
+    }
+
+    /// 开播/下播是场次边界，必须进归档：开播带 `live_time`，下播带 `send_time`。
+    #[test]
+    fn archive_keeps_session_boundaries() {
+        let live = serde_json::json!({"cmd": "LIVE", "live_time": 1_800_000_000u64});
+        let parsed = events("1001", &live);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source, danmaku_kit::time::TimeSource::Server);
+        assert_eq!(parsed[0].event.id, "live-1001-1800000000");
+
+        let preparing = serde_json::json!({
+            "cmd": "PREPARING",
+            "roomid": "1001",
+            "send_time": 1_800_003_600_000i64
+        });
+        let parsed = events("1001", &preparing);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source, danmaku_kit::time::TimeSource::Server);
+        assert_eq!(parsed[0].event.timestamp, 1_800_003_600);
+    }
+
+    /// 状态类数据走汇总通道：不占事件时间轴，整场只保留最终值与变更序列。
+    #[test]
+    fn summary_collects_state_without_event_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut capture = Capture::new(super::super::store::Store::open(dir.path()).unwrap());
+        let room = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "原标题".into(),
+            live_start_ms: Some(1_800_000_000_000),
+        };
+        capture.room = Some(room.clone());
+
+        // 先来一条服务端事件，给在线人数提供时间锚点。
+        capture.last_server_ts = Some(1_800_000_100);
+
+        for cmd in [
+            serde_json::json!({"cmd": "WATCHED_CHANGE", "data": {"num": 17903}}),
+            serde_json::json!({"cmd": "LIKE_INFO_V3_UPDATE", "data": {"click_count": 3227}}),
+            serde_json::json!({"cmd": "ONLINE_RANK_COUNT", "data": {"count": 1084, "online_count": 5000}}),
+            serde_json::json!({"cmd": "ROOM_CHANGE", "data": {
+                "title": "新标题", "area_id": 371, "area_name": "虚拟主播",
+                "parent_area_id": 9, "parent_area_name": "虚拟主播"
+            }}),
+            // 重复下发同一标题不应重复记录
+            serde_json::json!({"cmd": "ROOM_CHANGE", "data": {
+                "title": "新标题", "area_id": 371, "area_name": "虚拟主播",
+                "parent_area_id": 9, "parent_area_name": "虚拟主播"
+            }}),
+        ] {
+            capture.capture_summary("1001", &cmd).unwrap();
+        }
+
+        let summary = capture.store.summary("1001").unwrap();
+        assert_eq!(summary.watched, Some(17903));
+        assert_eq!(summary.likes, Some(3227));
+        assert_eq!(summary.online.len(), 1);
+        // 时间借用服务端事件，不是本机时钟
+        assert_eq!(summary.online[0].at_ms, 1_800_000_100_000);
+        assert_eq!(summary.online[0].online, 5000);
+        assert_eq!(summary.online[0].count, 1084);
+        // 重复的标题变更只记一次
+        assert_eq!(summary.room_changes.len(), 1);
+        assert_eq!(summary.room_changes[0].title, "新标题");
+        assert_eq!(summary.room_changes[0].area_id, Some(371));
+    }
+
+    /// 没有服务端时间锚点时跳过在线人数，不把本机时钟混进时间轴。
+    #[test]
+    fn summary_skips_online_without_server_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut capture = Capture::new(super::super::store::Store::open(dir.path()).unwrap());
+        capture.capture_summary(
+            "1001",
+            &serde_json::json!({"cmd": "ONLINE_RANK_COUNT", "data": {"count": 1, "online_count": 2}}),
+        )
+        .unwrap();
+        let summary = capture.store.summary("1001").unwrap();
+        assert!(summary.online.is_empty());
+    }
+
+    /// 下播缺 `send_time` 时标为本机兜底，交给 frame() 借用邻近服务端时间。
+    #[test]
+    fn preparing_without_send_time_is_flagged_for_borrowing() {
+        let preparing = serde_json::json!({"cmd": "PREPARING", "roomid": "1001"});
+        let parsed = events("1001", &preparing);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].source,
+            danmaku_kit::time::TimeSource::LocalFallback
+        );
     }
 
     /// 归档不记录覆盖区间：心跳只更新状态，不产生任何归档条目。

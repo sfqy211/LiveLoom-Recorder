@@ -1,6 +1,5 @@
 use crate::capture::Room;
 use anyhow::{Context, Result};
-use danmaku_kit::DanmakuEvent;
 use liveloom_contract::Batch;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -9,7 +8,8 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 pub enum Item {
-    Event(DanmakuEvent),
+    /// 事件连同时间来源一起入队：上传时只发事件本体，来源用于本地排查。
+    Event(danmaku_kit::time::TimedEvent),
 }
 
 pub struct Store(Connection);
@@ -35,7 +35,12 @@ impl Store {
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 capture TEXT, last_upload_ms INTEGER, upload_error TEXT
              );
-             INSERT OR IGNORE INTO recorder_status(singleton) VALUES (1);",
+             INSERT OR IGNORE INTO recorder_status(singleton) VALUES (1);
+             -- 场次汇总：状态类数据的最终值与房间变更记录。
+             -- 与 observations 分开：这些是「整场一个值」，不随事件队列消费。
+             CREATE TABLE IF NOT EXISTS session_summary (
+                room TEXT PRIMARY KEY, summary TEXT NOT NULL
+             );",
         )?;
         Ok(Self(db))
     }
@@ -59,6 +64,44 @@ impl Store {
             params![room, anchor.or(old_anchor), fenced],
         )?;
         Ok(fenced || anchor.is_none())
+    }
+
+    /// 读取场次汇总（缺省为空汇总）。
+    pub fn summary(&self, room: &str) -> Result<liveloom_contract::SessionSummary> {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT summary FROM session_summary WHERE room=?1",
+                [room],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match raw {
+            Some(json) => serde_json::from_str(&json)?,
+            None => liveloom_contract::SessionSummary::default(),
+        })
+    }
+
+    /// 覆盖写入场次汇总。
+    pub fn save_summary(
+        &self,
+        room: &str,
+        summary: &liveloom_contract::SessionSummary,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO session_summary(room,summary) VALUES(?1,?2)
+             ON CONFLICT(room) DO UPDATE SET summary=excluded.summary",
+            params![room, serde_json::to_string(summary)?],
+        )?;
+        Ok(())
+    }
+
+    /// 取走汇总并清空（上传成功后调用，避免下一场复用旧值）。
+    pub fn take_summary(&self, room: &str) -> Result<liveloom_contract::SessionSummary> {
+        let summary = self.summary(room)?;
+        self.0
+            .execute("DELETE FROM session_summary WHERE room=?1", [room])?;
+        Ok(summary)
     }
 
     pub fn record(&self, room: &Room, held: bool, item: Item) -> Result<()> {
@@ -108,10 +151,22 @@ impl Store {
             })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut events = vec![];
+        // 汇总直接走事务连接读取：summary() 会借用 &self，与已持有的事务冲突。
+        let summary_raw: Option<String> = tx
+            .query_row(
+                "SELECT summary FROM session_summary WHERE room=?1",
+                [&room.room_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let summary: liveloom_contract::SessionSummary = match summary_raw {
+            Some(json) => serde_json::from_str(&json)?,
+            None => liveloom_contract::SessionSummary::default(),
+        };
+        let mut events: Vec<danmaku_kit::DanmakuEvent> = vec![];
         for (id, json) in rows {
-            let Item::Event(event) = serde_json::from_str(&json)?;
-            events.push(event);
+            let Item::Event(timed) = serde_json::from_str(&json)?;
+            events.push(timed.event);
             tx.execute("DELETE FROM observations WHERE id=?1", [id])?;
         }
         let batch = Batch {
@@ -125,6 +180,8 @@ impl Store {
                 .live_start_ms
                 .context("unresolved item in upload queue")?,
             events,
+            // 汇总随每批一起带上：状态类数据没有事件时间，只能走汇总通道。
+            summary,
         };
         let id = batch.batch_id.to_string();
         let body = serde_json::to_string(&batch)?;
@@ -204,7 +261,7 @@ mod tests {
 
     /// 构造一条与真实解析结果同形的共享事件。`dmid` 落在 `info[0][5]`，
     /// 共享解析器直接拿它当事件 id。
-    fn event(dmid: u64, text: &str) -> DanmakuEvent {
+    fn event(dmid: u64, text: &str) -> danmaku_kit::time::TimedEvent {
         let command = json!({
             "cmd": "DANMU_MSG",
             "info": [
@@ -213,10 +270,11 @@ mod tests {
                 [42, "观众"]
             ]
         });
-        protocol::parse_danmaku_events(&command, 1001)
+        let event = protocol::parse_danmaku_events(&command, 1001)
             .into_iter()
             .next()
-            .expect("danmaku event")
+            .expect("danmaku event");
+        danmaku_kit::time::TimedEvent::server(event)
     }
 
     #[test]
