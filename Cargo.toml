@@ -17,10 +17,10 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
-danmaku-kit = { version = "=0.1.1", features = ["bili-api"] }
+danmaku-kit = { version = "=0.2.0", features = ["bili-api"] }
 futures-util = "0.3"
 image = "0.25"
-liveloom-contract = "=0.1.0"
+liveloom-contract = "=0.1.1"
 md-5 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

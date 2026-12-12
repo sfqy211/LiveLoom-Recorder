@@ -547,9 +547,9 @@ dependencies = [
 
 [[package]]
 name = "danmaku-kit"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c3fc89dddfa4dacaf7f4bc8288cb8afc4b7d96b9990aeafe1fe348694c31b4f"
+checksum = "f36a49d4dbb49756aaad92d1061d0f1957780f6cb75cc28123106ec7fdf2a2cb"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -1352,9 +1352,9 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "liveloom-contract"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371788e865fd0b1c60cce524cffd7614b5c7299a86a82c0a25f2b6ed05dc86e0"
+checksum = "7c9bce324a097a1bd1a85195c8fac3619fbc2e6766dc979c0a8246d3a685f24d"
 dependencies = [
  "danmaku-kit",
  "serde",
