@@ -1,5 +1,6 @@
 mod bilibili;
 mod capture;
+mod scheduler;
 mod store;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -42,10 +43,20 @@ enum Action {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Record public text anonymously until Ctrl+C.
+    /// Record one or more rooms until Ctrl+C.
+    ///
+    /// `--room` 可重复传多个房间；也可以用 `--config` 指定配置文件，
+    /// 在其中声明多个账号与多个房间，由调度器分配。
     Capture {
+        /// 要录制的房间号，可重复。
         #[arg(long, env = "LIVELOOM_RECORDER_ROOM", value_parser = clap::value_parser!(u64).range(1..))]
-        room: u64,
+        room: Vec<u64>,
+        /// 多账号多房间配置文件（TOML）。与 --room 互斥。
+        #[arg(long, conflicts_with = "room")]
+        config: Option<PathBuf>,
+        /// 单账号最多同时连几个房间（仅 --config 生效，默认 3）
+        #[arg(long)]
+        account_capacity: Option<usize>,
         #[command(flatten)]
         upload: UploadTarget,
     },
@@ -101,28 +112,19 @@ fn client_builder() -> reqwest::ClientBuilder {
 ///
 /// 只校验字段齐全；Cookie 是否真的有效由 `Session::connect` 用 nav 接口确认。
 /// 未配置时直接报错退出——匿名录制的数据不满足跨节点去重的前提。
-fn load_bili_credential(
-    cookie_file: Option<&Path>,
-) -> Result<danmaku_kit::bili::credential::BiliCredential> {
+/// 读 Cookie 原文：优先用文件，其次环境变量。
+fn load_cookie_text(cookie_file: Option<&Path>) -> Result<String> {
     let raw = match cookie_file {
         Some(path) => fs::read_to_string(path)
             .with_context(|| format!("读取 B 站 Cookie 文件失败：{}", path.display()))?,
         None => std::env::var("LIVELOOM_BILI_COOKIE").unwrap_or_default(),
     };
-    let raw = raw.trim();
+    let raw = raw.trim().to_string();
     ensure!(
         !raw.is_empty(),
         "录制需要 B 站账号：请设置 LIVELOOM_BILI_COOKIE，或用 --bili-cookie-file 指定 Cookie 文件"
     );
-    let mut credential = danmaku_kit::bili::credential::BiliCredential::from_cookie_str(raw);
-    credential
-        .validate_for_send()
-        .map_err(|reason| anyhow!("B 站 Cookie 不完整：{reason}"))?;
-    // 扫码登录只返回 SESSDATA/bili_jct/DedeUserID 等 5 项，没有 buvid3。
-    // `getDanmuInfo` 的风控要求带 buvid，缺了会返回 -352（ticket unavailable），
-    // 所以这里补一个；有就保留原值。
-    danmaku_kit::bili::buvid::ensure_buvid(&mut credential);
-    Ok(credential)
+    Ok(raw)
 }
 
 /// 扫码登录：终端打印二维码，轮询到成功后把 Cookie 写到 `path`。
@@ -308,6 +310,8 @@ impl Uploader {
     async fn flush(&self, store: &mut Store) -> Result<usize> {
         let result = self.send_batches(store).await;
         if let Err(error) = &result {
+            // 发送失败要把在途标记清掉，否则这批永远不会被再次取走。
+            store.release_inflight()?;
             store.upload_failed(&format!("{error:#}"))?;
         }
         result
@@ -374,56 +378,286 @@ async fn main() -> Result<()> {
                     .await?
             );
         }
-        Action::Capture { room, upload } => {
+        Action::Capture { room, config, account_capacity, upload } => {
             let _lock = writer_lock(&cli.state)?;
-            let uploader = Uploader::new(upload)?;
-            let credential = load_bili_credential(cli.bili_cookie_file.as_deref())?;
-            let login = bilibili::Session::connect(credential).await?;
-            eprintln!("已登录 B 站账号 uid={}", login.uid);
-            let mut capture = Capture::new(store);
-            capture.monitor(room)?;
-            if let Some(uploader) = uploader {
-                let mut upload_store = Store::open(&cli.state)?;
-                tokio::spawn(async move {
-                    loop {
-                        if let Err(e) = uploader.flush(&mut upload_store).await {
-                            eprintln!("upload: {e}");
-                        }
-                        tokio::time::sleep(Duration::from_secs(15)).await;
-                    }
-                });
-            }
-            let running = async {
-                let mut consecutive_failures = 0_u32;
-                loop {
-                    capture.phase(Phase::Connecting)?;
-                    let heartbeats = capture.heartbeat_count;
-                    let result = bilibili::session(&login, &mut capture, room).await;
-                    if result.is_ok() || capture.heartbeat_count != heartbeats {
-                        consecutive_failures = 0;
-                    }
-                    capture.disconnected();
-                    let delay = reconnect_delay(consecutive_failures);
-                    if let Err(error) = result {
-                        let next_retry_at_ms =
-                            chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
-                        capture.retrying(format!("{error:#}"), next_retry_at_ms)?;
-                        eprintln!(
-                            "Room {room}: {error:#}. Next retry in {}s.",
-                            delay.as_secs()
-                        );
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                    }
-                    tokio::time::sleep(delay).await;
-                }
-            };
-            tokio::select! {
-                result = running => { let result: Result<()> = result; result?; },
-                signal = tokio::signal::ctrl_c() => signal?,
-            }
-            capture.phase(Phase::Stopped)?;
+            let cookie_file = cli.bili_cookie_file.clone();
+            run_capture(
+                &cli.state,
+                cookie_file,
+                store,
+                room,
+                config,
+                account_capacity,
+                upload,
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+/// 一个房间的录制任务：连上、录、断了重连，直到收到 Ctrl+C。
+///
+/// 每个房间独立 task、独立 SQLite 连接。这样某个房间的 B 站连接出问题
+/// （断流、被风控、房间不存在）只影响它自己，其它房间照常录。
+#[derive(Debug)]
+enum RoomExit {
+    /// 账号失效，需要把这个房间迁给别的账号。
+    AccountDead,
+}
+
+async fn room_loop(
+    state: PathBuf,
+    login: bilibili::Session,
+    room: u64,
+) -> Result<RoomExit> {
+    // 每个 task 用自己的连接：rusqlite 的 Connection 不是 Sync，
+    // 共享一个会给所有房间加锁，多房间就退化成串行了。
+    let mut store = Store::open(&state)?;
+    let mut capture = Capture::new(store);
+    capture.monitor(room)?;
+    let mut consecutive_failures = 0_u32;
+    loop {
+        capture.phase(Phase::Connecting)?;
+        let heartbeats = capture.heartbeat_count;
+        let result = bilibili::session(&login, &mut capture, room).await;
+        if result.is_ok() || capture.heartbeat_count != heartbeats {
+            consecutive_failures = 0;
+        }
+        capture.disconnected();
+        let delay = reconnect_delay(consecutive_failures);
+        if let Err(error) = result {
+            // 账号失效不能退避重试：换多久都一样，必须交给调度器迁走。
+            if bilibili::is_account_dead(&error) {
+                let next_retry_at_ms =
+                    chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
+                capture.retrying(format!("账号失效：{error:#}"), next_retry_at_ms)?;
+                eprintln!("Room {room}: 账号失效，交由调度器迁移");
+                return Ok(RoomExit::AccountDead);
+            }
+            let next_retry_at_ms =
+                chrono::Utc::now().timestamp_millis() + delay.as_millis() as i64;
+            capture.retrying(format!("{error:#}"), next_retry_at_ms)?;
+            eprintln!("Room {room}: {error:#}. Next retry in {}s.", delay.as_secs());
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+        tokio::time::sleep(delay).await;
+        // 释放连接，下一轮重新打开
+        store = Store::open(&state)?;
+        capture = Capture::new(store);
+        capture.monitor(room)?;
+    }
+}
+
+/// 起所有房间的录制任务 + 一个共享的上传任务，等 Ctrl+C。
+async fn run_capture(
+    state: &Path,
+    cookie_file: Option<PathBuf>,
+    _store: Store,
+    rooms: Vec<u64>,
+    config: Option<PathBuf>,
+    account_capacity: Option<usize>,
+    upload: UploadTarget,
+) -> Result<()> {
+    // 账号与房间清单：配置文件优先，否则用命令行单账号 + --room 列表。
+    let (accounts, rooms, capacity) = match config {
+        Some(path) => {
+            let (accounts, rooms, file_capacity) = scheduler::load_config(&path)?;
+            (accounts, rooms, account_capacity.unwrap_or(file_capacity))
+        }
+        None => {
+            ensure!(!rooms.is_empty(), "至少需要一个 --room 或用 --config 指定配置");
+            // 单账号模式：Cookie 仍走原有来源（--bili-cookie-file / 环境变量）。
+            let raw = load_cookie_text(cookie_file.as_deref())?;
+            let tmp = state.join("bili-cookie.txt");
+            fs::write(&tmp, raw)?;
+            (
+                vec![scheduler::Account {
+                    uid: 0,
+                    cookie_file: tmp,
+                }],
+                rooms,
+                account_capacity.unwrap_or(scheduler::DEFAULT_ACCOUNT_CAPACITY),
+            )
+        }
+    };
+
+    // 逐个账号登录，拿到会话（含真实 uid 与 ws 鉴权所需 buvid）。
+    let mut sessions = std::collections::HashMap::new();
+    for account in &accounts {
+        let raw = account.load_cookie()?;
+        let mut credential =
+            danmaku_kit::bili::credential::BiliCredential::from_cookie_str(raw.trim());
+        credential
+            .validate_for_send()
+            .map_err(|reason| anyhow!("Cookie 不完整（{}）：{reason}", account.cookie_file.display()))?;
+        danmaku_kit::bili::buvid::ensure_buvid(&mut credential);
+        // 单个账号登录失败不终止整个进程：其余健康账号还能录。
+        // 全部账号都失败时才报错（由后面的空会话检查兜底）。
+        let login = match bilibili::Session::connect(credential).await {
+            Ok(login) => login,
+            Err(error) => {
+                eprintln!(
+                    "账号 {} 登录失败，跳过：{error:#}",
+                    account.cookie_file.display()
+                );
+                continue;
+            }
+        };
+        if login.uid != account.uid && account.uid != 0 {
+            eprintln!(
+                "警告：{} 实际登录 uid={}，与配置的 uid={} 不一致，以实际为准",
+                account.cookie_file.display(),
+                login.uid,
+                account.uid
+            );
+        }
+        // 用真实 uid 作键：同一份 Cookie 配了两次会合并成一个账号，
+        // 必须显式报错而不是静默减少可用槽位。
+        if sessions.contains_key(&login.uid) {
+            anyhow::bail!(
+                "账号 uid={} 重复登录：{} 与其它 Cookie 是同一个账号",
+                login.uid,
+                account.cookie_file.display()
+            );
+        }
+        eprintln!("已登录 B 站账号 uid={}，负责房间由调度器分配", login.uid);
+        sessions.insert(login.uid, login);
+    }
+
+    ensure!(
+        !sessions.is_empty(),
+        "没有任何可用账号：所有 Cookie 都登录失败"
+    );
+
+    // 调度：房间尽量均摊到各账号。
+    let account_list: Vec<scheduler::Account> = sessions
+        .keys()
+        .map(|uid| scheduler::Account {
+            uid: *uid,
+            cookie_file: PathBuf::new(),
+        })
+        .collect();
+    let mut plan = scheduler::Scheduler::new(&account_list, capacity);
+    let mut assignments: Vec<(u64, u64)> = Vec::new();
+    let mut blocked: Vec<u64> = Vec::new();
+    for room in &rooms {
+        match plan.assign(*room) {
+            Some(uid) => assignments.push((*room, uid)),
+            None => blocked.push(*room),
+        }
+    }
+    if !blocked.is_empty() {
+        eprintln!(
+            "以下房间暂无可用账号（{} 个账号 × 每号 {} 个连接 = {} 个槽位，共 {} 个房间）：{:?}",
+            sessions.len(),
+            capacity,
+            sessions.len() * capacity,
+            rooms.len(),
+            blocked
+        );
+    }
+    for account in sessions.keys() {
+        eprintln!("账号 {account} 负责房间：{:?}", plan.rooms_of(*account));
+    }
+
+    if let Some(uploader) = Uploader::new(upload)? {
+        let upload_state = state.to_path_buf();
+        tokio::spawn(async move {
+            let mut upload_store = match Store::open(&upload_state) {
+                Ok(store) => store,
+                Err(error) => {
+                    eprintln!("upload: 打开本地队列失败：{error:#}");
+                    return;
+                }
+            };
+            loop {
+                if let Err(e) = uploader.flush(&mut upload_store).await {
+                    eprintln!("upload: {e}");
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    // 每个房间一个 task：失败互不影响。
+    //
+    // task 返回 `AccountDead` 时把房间重新分配给还健康的账号——这正是
+    // `Scheduler::mark_unhealthy` + `assign` 的用途。用一个 mpsc 收集退出信号，
+    // 主循环据此决定是否重启该房间。
+    let (exit_tx, mut exit_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64, RoomExit)>();
+
+    // 启动一个房间（把 spawn 逻辑抽出来，迁移时复用）。
+    fn spawn_room(
+        state: &Path,
+        login: bilibili::Session,
+        room: u64,
+        uid: u64,
+        exit_tx: tokio::sync::mpsc::UnboundedSender<(u64, u64, RoomExit)>,
+    ) -> tokio::task::JoinHandle<()> {
+        let state = state.to_path_buf();
+        tokio::spawn(async move {
+            let exit = match room_loop(state, login, room).await {
+                Ok(exit) => exit,
+                Err(error) => {
+                    eprintln!("Room {room}: 任务异常退出：{error:#}");
+                    return;
+                }
+            };
+            let _ = exit_tx.send((room, uid, exit));
+        })
+    }
+
+    let mut tasks = Vec::new();
+    for (room, uid) in assignments {
+        let Some(login) = sessions.get(&uid) else {
+            continue;
+        };
+        tasks.push(spawn_room(state, login.clone(), room, uid, exit_tx.clone()));
+    }
+
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal?,
+        _ = async {
+            // 监听房间任务退出：账号失效时把房间迁到别的账号并重启。
+            while let Some((room, uid, exit)) = exit_rx.recv().await {
+                match exit {
+                    RoomExit::AccountDead => {
+                        eprintln!("账号 {uid} 失效，开始迁移房间 {room}");
+                        plan.mark_unhealthy(uid);
+                        // 该账号负责的其它房间也一并回收，它们会各自上报 AccountDead。
+                        match plan.assign(room) {
+                            Some(new_uid) => {
+                                let Some(login) = sessions.get(&new_uid) else {
+                                    eprintln!("Room {room}: 新账号 {new_uid} 无会话，跳过");
+                                    continue;
+                                };
+                                eprintln!("Room {room}: 迁移到账号 {new_uid}");
+                                tasks.push(spawn_room(
+                                    state,
+                                    login.clone(),
+                                    room,
+                                    new_uid,
+                                    exit_tx.clone(),
+                                ));
+                            }
+                            None => {
+                                eprintln!(
+                                    "Room {room}: 没有可用账号了（全部失效或已满容），已停止录制"
+                                );
+                                if let Ok(store) = Store::open(state) {
+                                    let mut capture = Capture::new(store);
+                                    let _ = capture.monitor(room);
+                                    let _ = capture.phase(Phase::Stopped);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } => {}
+    }
+    eprintln!("收到停止信号，结束所有房间的采集");
     Ok(())
 }
 
@@ -449,10 +683,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.txt");
         fs::write(&path, "   ").unwrap();
-        assert!(load_bili_credential(Some(&path)).is_err());
+        assert!(load_cookie_text(Some(&path)).is_err());
 
         let missing = dir.path().join("absent.txt");
-        assert!(load_bili_credential(Some(&missing)).is_err());
+        assert!(load_cookie_text(Some(&missing)).is_err());
     }
 
     #[test]
@@ -461,7 +695,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("partial.txt");
         fs::write(&path, "buvid3=xyz").unwrap();
-        let error = load_bili_credential(Some(&path)).unwrap_err().to_string();
+        let raw = load_cookie_text(Some(&path)).unwrap();
+        let credential = danmaku_kit::bili::credential::BiliCredential::from_cookie_str(&raw);
+        let error = credential.validate_for_send().unwrap_err();
         assert!(
             error.contains("SESSDATA"),
             "错误信息应指出缺哪个字段：{error}"
@@ -474,7 +710,8 @@ mod tests {
         let path = dir.path().join("full.txt");
         // SESSDATA 已经是百分号编码形态时原样保留，不重复编码。
         fs::write(&path, "SESSDATA=abc%2Cdef; bili_jct=token; DedeUserID=42").unwrap();
-        let credential = load_bili_credential(Some(&path)).unwrap();
+        let raw = load_cookie_text(Some(&path)).unwrap();
+        let credential = danmaku_kit::bili::credential::BiliCredential::from_cookie_str(&raw);
         assert_eq!(credential.sessdata.as_deref(), Some("abc%2Cdef"));
         assert_eq!(credential.dede_user_id.as_deref(), Some("42"));
     }

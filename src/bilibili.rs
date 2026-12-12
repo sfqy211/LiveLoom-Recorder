@@ -14,6 +14,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 ///
 /// Recorder 必须带 B 站账号：匿名连接会被降级（不推 uid、昵称打码、部分事件
 /// 缺时间字段），跨节点去重的 id 就不可靠了。
+#[derive(Clone)]
 pub struct Session {
     /// 共享内核的 B 站客户端：请求签名、Cookie、WBI 缓存都由它负责。
     pub api: BiliApiClient,
@@ -126,6 +127,25 @@ async fn tickets(api: &BiliApiClient, id: u64) -> Result<(Vec<String>, String)> 
         })
         .collect();
     Ok((hosts, token))
+}
+
+/// 判定一条错误文本是否代表账号失效。
+///
+/// 区分「网络抖动」与「账号失效」很关键：前者退避重连即可；后者必须把该账号
+/// 负责的所有房间迁到别的账号，否则会一直用一份已经不可用的 Cookie 重试。
+///
+/// B 站 WS 鉴权回包在 `code != 0` 时给出原因，常见值：
+/// - `-101` 账号未登录（Cookie 过期）
+/// - `-352` 风控校验失败（buvid/token 不合法，通常是账号被临时限制）
+/// 这两个都不该继续拿同一份 Cookie 重试。
+pub fn is_account_dead(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("code=-101")
+        || text.contains("code\":-101")
+        || text.contains("-101")
+        || text.contains("-352")
+        || text.contains("账号未登录")
+        || text.contains("登录态无效")
 }
 
 pub async fn session(login: &Session, capture: &mut Capture, requested: u64) -> Result<()> {
