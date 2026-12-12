@@ -1,0 +1,38 @@
+# LiveLoom Recorder 多账号多房间配置示例
+#
+# 用法：
+#   liveloom-recorder --state recorder-data capture --config recorder.toml --server http://127.0.0.1:8080
+#
+# 调度规则（见 src/scheduler.rs）：
+#   - 房间固定绑一个账号，直到该账号失效才迁移（固定绑定避免频繁换号触发风控）
+#   - 分配时选「当前连接数最少」的健康账号，平局按 uid 升序，结果可复现
+#   - 账号失效（Cookie 过期 / 被踢 / 风控 code=-101 或 -352）时，它名下的
+#     房间自动迁给其它健康账号；没有可用账号时房间标记为已停止
+
+# 单账号最多同时连几个房间。B 站未公开阈值，社区同类工具常取 2~5，默认 3。
+account_capacity = 2
+
+# 每个账号对应一份 Cookie 文件。路径相对本配置文件所在目录。
+# Cookie 至少需要 SESSDATA / bili_jct / DedeUserID；缺 buvid3 时程序会自动补。
+[[accounts]]
+uid = 1221090325
+cookie_file = "cookies/account-a.txt"
+
+[[accounts]]
+uid = 182587768
+cookie_file = "cookies/account-b.txt"
+
+# 要录制的房间。每个房间独立任务，失败互不影响。
+[[rooms]]
+room_id = 1819198003
+
+[[rooms]]
+room_id = 1819686881
+
+[[rooms]]
+room_id = 22637261
+
+# 也可以只写房间号而不用配置文件：
+#   liveloom-recorder --state recorder-data capture \
+#     --room 1819198003 --room 1819686881 \
+#     --bili-cookie-file cookie.txt --server http://127.0.0.1:8080
