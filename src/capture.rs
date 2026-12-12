@@ -252,9 +252,14 @@ impl Capture {
                 .context("room metadata required before frames")?;
             match packet {
                 ParsedPacket::AuthReply(data) => {
+                    // 必须把 B 站给的 code 拼进错误：上层靠 code 区分
+                    // 「账号失效」与「网络抖动」，只给一句固定文案会让
+                    // Cookie 过期时一直重试、永远不触发房间迁移。
+                    let code = data.get("code").and_then(Value::as_i64).unwrap_or(-1);
                     ensure!(
-                        data.get("code").and_then(Value::as_i64) == Some(0),
-                        "Bilibili WebSocket authentication rejected"
+                        code == 0,
+                        "Bilibili WebSocket 鉴权被拒 code={code} msg={}",
+                        data.get("message").and_then(Value::as_str).unwrap_or("")
                     );
                     self.authenticated = true;
                     if let Some(status) = &mut self.status {

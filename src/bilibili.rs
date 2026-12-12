@@ -129,23 +129,46 @@ async fn tickets(api: &BiliApiClient, id: u64) -> Result<(Vec<String>, String)> 
     Ok((hosts, token))
 }
 
-/// 判定一条错误文本是否代表账号失效。
+/// 账号层面的失败原因。
 ///
-/// 区分「网络抖动」与「账号失效」很关键：前者退避重连即可；后者必须把该账号
-/// 负责的所有房间迁到别的账号，否则会一直用一份已经不可用的 Cookie 重试。
+/// 区分「网络抖动」与「账号问题」很关键：前者退避重连即可；后者必须把该账号
+/// 负责的所有房间迁走。两者处理方式还不同：
+///
+/// - `-101`（未登录）：Cookie 真失效，只能人工重新扫码，永久判死。
+/// - `-352`（风控）：往往只是临时限制，冷却一段时间后自动恢复；
+///   参考 danmu_vue 的做法取 10 分钟。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountFailure {
+    /// Cookie 失效，需要重新登录。
+    Expired,
+    /// 风控临时限制，冷却后可能恢复。
+    Throttled,
+}
+
+impl AccountFailure {
+    /// 冷却时长。`Expired` 不适用（永久）。
+    pub fn cooldown(self) -> Option<Duration> {
+        match self {
+            AccountFailure::Expired => None,
+            AccountFailure::Throttled => Some(Duration::from_secs(600)),
+        }
+    }
+}
+
+/// 判定一条错误是否属于账号层面的失败。
 ///
 /// B 站 WS 鉴权回包在 `code != 0` 时给出原因，常见值：
 /// - `-101` 账号未登录（Cookie 过期）
-/// - `-352` 风控校验失败（buvid/token 不合法，通常是账号被临时限制）
-/// 这两个都不该继续拿同一份 Cookie 重试。
-pub fn is_account_dead(error: &anyhow::Error) -> bool {
+/// - `-352` 风控校验失败（buvid/token 不合法，通常是被临时限制）
+pub fn account_failure(error: &anyhow::Error) -> Option<AccountFailure> {
     let text = format!("{error:#}");
-    text.contains("code=-101")
-        || text.contains("code\":-101")
-        || text.contains("-101")
-        || text.contains("-352")
-        || text.contains("账号未登录")
-        || text.contains("登录态无效")
+    if text.contains("-101") || text.contains("账号未登录") {
+        return Some(AccountFailure::Expired);
+    }
+    if text.contains("-352") || text.contains("登录态无效") {
+        return Some(AccountFailure::Throttled);
+    }
+    None
 }
 
 pub async fn session(login: &Session, capture: &mut Capture, requested: u64) -> Result<()> {
@@ -193,5 +216,34 @@ pub async fn session(login: &Session, capture: &mut Capture, requested: u64) -> 
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 鉴权失败必须能被识别成账号问题，否则 Cookie 过期时会一直重试，
+    /// 调度器永远收不到迁移信号。
+    #[test]
+    fn detects_expired_account_from_auth_code() {
+        let error = anyhow!("Bilibili WebSocket 鉴权被拒 code=-101 msg=账号未登录");
+        assert_eq!(account_failure(&error), Some(AccountFailure::Expired));
+        assert_eq!(AccountFailure::Expired.cooldown(), None);
+    }
+
+    /// -352 是临时风控，应该给冷却期而不是永久判死。
+    #[test]
+    fn detects_throttled_account_with_cooldown() {
+        let error = anyhow!("Bilibili WebSocket 鉴权被拒 code=-352 msg=");
+        assert_eq!(account_failure(&error), Some(AccountFailure::Throttled));
+        assert!(AccountFailure::Throttled.cooldown().is_some());
+    }
+
+    /// 网络错误不能被误判成账号问题，否则会白白迁走房间。
+    #[test]
+    fn network_errors_are_not_account_failures() {
+        let error = anyhow!("WebSocket authentication or heartbeat timeout");
+        assert_eq!(account_failure(&error), None);
     }
 }
