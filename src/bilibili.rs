@@ -73,12 +73,18 @@ async fn room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
         info.room.uname.clone()
     };
     // `get_room_info` 不返回 live_time，需要额外查一次；未开播时为空。
+    //
+    // 开播锚点是场次身份的一部分：没有它就拼不出 session_id，收到的所有事件
+    // 都无法归属。所以这里不能静默降级——拿不到就当作暂时不可录，让上层退避
+    // 重试，而不是连上 WS 录一堆注定要丢弃的数据。
     let anchor = if info.is_live {
-        api.get_live_time(requested)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|secs| to_unix_millis(secs as i64))
+        Some(
+            api.get_live_time(requested)
+                .await
+                .map_err(|error| anyhow!("获取开播时间失败：{error}"))?
+                .and_then(|secs| to_unix_millis(secs as i64))
+                .context("房间在直播中，但接口没有返回开播时间")?,
+        )
     } else {
         None
     };

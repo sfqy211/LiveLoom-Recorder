@@ -325,9 +325,17 @@ impl Capture {
                         if timed.source == danmaku_kit::time::TimeSource::Server {
                             self.last_server_ts = Some(timed.event.timestamp as i64);
                         }
-                        let held = self.held
+                        // 锚点是场次身份的一部分：没有锚点就算不出 session_id，
+                        // 事件无法归属到任何一场；早于锚点的事件属于上一场的残留。
+                        // 两种都直接丢弃——留在本地队列永远传不上去，只会一直堆积。
+                        let unresolved = self.held
+                            || room.live_start_ms.is_none()
                             || room.live_start_ms.is_some_and(|start| event_ts_ms < start);
-                        self.store.record(room, held, Item::Event(timed))?;
+                        if unresolved {
+                            self.store.count_dropped()?;
+                            continue;
+                        }
+                        self.store.record(room, false, Item::Event(timed))?;
                     }
                     // 状态类数据不进事件流：它们没有服务端时间，属于「整场一个值」。
                     let room_key = room.room_id.clone();
