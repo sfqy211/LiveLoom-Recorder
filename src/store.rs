@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, time::Duration};
 use uuid::Uuid;
 
+/// 单批上传的载荷上限。按字节而非条数，见 `next_batch` 的说明。
+pub const MAX_BATCH_BYTES: usize = 512 * 1024;
+
 #[derive(Deserialize, Serialize)]
 pub enum Item {
     /// 事件连同时间来源一起入队：上传时只发事件本体，来源用于本地排查。
@@ -39,6 +42,10 @@ impl Store {
                 last_upload_ms INTEGER, upload_error TEXT
              );
              INSERT OR IGNORE INTO recorder_status(singleton) VALUES (1);
+             -- 按房间统计因缺锚点/早于锚点而丢弃的事件数，便于排查录到了却没上传。
+             CREATE TABLE IF NOT EXISTS dropped_events (
+                room TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0
+             );
              -- 每个房间独立的采集状态：多房间并发时不能共用一行。
              CREATE TABLE IF NOT EXISTS capture_status (
                 room TEXT PRIMARY KEY, status TEXT NOT NULL
@@ -84,6 +91,17 @@ impl Store {
             params![room, anchor.or(old_anchor), fenced],
         )?;
         Ok(fenced || anchor.is_none())
+    }
+
+    /// 记录一条因缺锚点而丢弃的事件。只计数不存内容：这些事件无法归属到
+    /// 任何场次，存下来也传不上去。
+    pub fn count_dropped(&self) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO dropped_events(room,count) VALUES('', 1)
+             ON CONFLICT(room) DO UPDATE SET count=count+1",
+            [],
+        )?;
+        Ok(())
     }
 
     /// 读取场次汇总（缺省为空汇总）。
@@ -172,14 +190,31 @@ impl Store {
             return Ok(None);
         };
         let room: Room = serde_json::from_str(&room_json)?;
+        // 按字节打包，不按条数：弹幕正文长度差异很大（普通弹幕几十字节，
+        // 醒目留言可能几百字节），按条数会打出体积极不稳定的批次。
+        //
+        // 上限 512KB 是经验值：一条 Batch 的 JSON 开销（字段名、id、时间戳）
+        // 让单条事件约 300–600 字节，512KB 大约 1000–1700 条。
         let rows = {
             let mut q = tx.prepare(
-                "SELECT id,item FROM observations WHERE held=0 AND room=?1 ORDER BY id LIMIT 64",
+                "SELECT id,item FROM observations WHERE held=0 AND room=?1 ORDER BY id",
             )?;
-            let mapped = q.query_map([&room_json], |r| {
+            let mut mapped = q.query_map([&room_json], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut selected = Vec::new();
+            let mut bytes = 0usize;
+            for row in &mut mapped {
+                let row = row?;
+                let size = row.1.len();
+                // 至少收一条：单条超过上限也要能发出去，否则会永久卡住队列。
+                if !selected.is_empty() && bytes + size > MAX_BATCH_BYTES {
+                    break;
+                }
+                bytes += size;
+                selected.push(row);
+            }
+            selected
         };
         // 汇总直接走事务连接读取：summary() 会借用 &self，与已持有的事务冲突。
         let summary_raw: Option<String> = tx
@@ -338,6 +373,7 @@ impl Store {
             "pending_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0")?,
             "rejected_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0")?,
             "sent_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1")?,
+            "dropped_events": count("SELECT COALESCE(SUM(count),0) FROM dropped_events")?,
             "rooms": rooms,
             "last_upload_ms": last_upload_ms,
             "upload_error": upload_error,
@@ -443,6 +479,38 @@ mod tests {
         let batch: Batch = serde_json::from_str(&body)?;
         assert_eq!(batch.room_id, "1002");
         assert_eq!(batch.events.len(), 1);
+        Ok(())
+    }
+
+    /// 批次按字节而不是条数打包：序列化后的事件体积差异很大。
+    #[test]
+    fn batches_respect_byte_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let room = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: Some(1_800_000_000_000),
+        };
+        // 每条约 2KB 正文，512KB 上限下不该一次全塞进去。
+        let big = "x".repeat(2_000);
+        let total = 400;
+        for i in 0..total {
+            store.record(&room, false, Item::Event(event(7_300_000_000_000 + i, &big)))?;
+        }
+        let (_, body) = store.next_batch()?.expect("first batch");
+        assert!(
+            body.len() <= MAX_BATCH_BYTES + 4_000,
+            "单批超过上限：{} 字节",
+            body.len()
+        );
+        let batch: Batch = serde_json::from_str(&body)?;
+        assert!(
+            batch.events.len() < total as usize,
+            "一批不该包含全部 {total} 条"
+        );
         Ok(())
     }
 }
