@@ -99,6 +99,8 @@ async fn room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
                 info.room.title.clone()
             },
             live_start_ms: anchor,
+            cover_url: info.room.cover,
+            avatar_url: info.room.avatar,
         },
         !info.is_live,
     ))

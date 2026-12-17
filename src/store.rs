@@ -241,6 +241,8 @@ impl Store {
             streamer_uid: room.streamer_uid,
             title: room.title,
             streamer_name: room.streamer_name,
+            cover_url: room.cover_url,
+            avatar_url: room.avatar_url,
             live_start_ms: room
                 .live_start_ms
                 .context("unresolved item in upload queue")?,
@@ -415,6 +417,8 @@ mod tests {
             streamer_name: "主播".into(),
             title: "标题".into(),
             live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
         };
         // 同一个 message id、不同正文：两个节点给出的内容冲突，必须都保留到
         // 上传阶段，由云端拒绝整批。
@@ -454,6 +458,8 @@ mod tests {
             streamer_name: "主播A".into(),
             title: "A".into(),
             live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
         };
         let room_b = Room {
             room_id: "1002".into(),
@@ -461,6 +467,8 @@ mod tests {
             streamer_name: "主播B".into(),
             title: "B".into(),
             live_start_ms: Some(1_800_000_100_000),
+            cover_url: None,
+            avatar_url: None,
         };
         // 交替写入两个房间的事件
         store.record(&room_a, false, Item::Event(event(1, "A1")))?;
@@ -493,6 +501,8 @@ mod tests {
             streamer_name: "主播".into(),
             title: "标题".into(),
             live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
         };
         // 每条约 2KB 正文，512KB 上限下不该一次全塞进去。
         let big = "x".repeat(2_000);
@@ -511,6 +521,50 @@ mod tests {
             batch.events.len() < total as usize,
             "一批不该包含全部 {total} 条"
         );
+        Ok(())
+    }
+
+    /// 录制时抓到的封面和头像必须随批次带到上传端；老回放数据没有这两个字段。
+    #[test]
+    fn batches_carry_room_cover_and_streamer_avatar() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let room = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: Some(1_800_000_000_000),
+            cover_url: Some("https://i0.hdslb.com/bfs/live/cover.jpg".into()),
+            avatar_url: Some("https://i1.hdslb.com/bfs/face/avatar.jpg".into()),
+        };
+        store.record(&room, false, Item::Event(event(7_300_000_000_001, "x")))?;
+        let (_, body) = store.next_batch()?.expect("batch");
+        let batch: Batch = serde_json::from_str(&body)?;
+        assert_eq!(
+            batch.cover_url.as_deref(),
+            Some("https://i0.hdslb.com/bfs/live/cover.jpg")
+        );
+        assert_eq!(
+            batch.avatar_url.as_deref(),
+            Some("https://i1.hdslb.com/bfs/face/avatar.jpg")
+        );
+
+        // 回放/老库没有两个字段时，序列化结果里不出现它们，服务端按缺省保留原值。
+        let legacy = Room {
+            room_id: "1002".into(),
+            streamer_uid: "43".into(),
+            streamer_name: "旧主播".into(),
+            title: "旧标题".into(),
+            live_start_ms: Some(1_800_000_100_000),
+            cover_url: None,
+            avatar_url: None,
+        };
+        store.record(&legacy, false, Item::Event(event(7_300_000_000_002, "y")))?;
+        let (_, body) = store.next_batch()?.expect("legacy batch");
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        assert!(value.get("cover_url").is_none());
+        assert!(value.get("avatar_url").is_none());
         Ok(())
     }
 }

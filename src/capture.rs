@@ -17,6 +17,12 @@ pub struct Room {
     pub streamer_name: String,
     pub title: String,
     pub live_start_ms: Option<i64>,
+    /// 开播时抓到的直播间封面（B 站 `user_cover`）。老回放数据没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    /// 主播头像（B 站 `face`）。供归档写到主播档案上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
 }
 
 pub fn number(value: &Value) -> Option<i64> {
@@ -507,6 +513,8 @@ mod tests {
             streamer_name: "主播".into(),
             title: "原标题".into(),
             live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
         };
         capture.room = Some(room.clone());
 
