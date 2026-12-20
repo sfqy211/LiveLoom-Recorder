@@ -47,8 +47,9 @@
   width: 30px;
   height: 30px;
   border-radius: var(--r-md);
-  background: var(--accent);
-  color: var(--text-on-accent);
+  /* 站点标记固定用 LiveLoom 品牌蓝 + 白条，与 favicon / 万象台保持一致，不随主题 accent 漂移。 */
+  background: #0b84fe;
+  color: #ffffff;
 }
 
 .brand__title {

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 
 import { api, errorMessage } from '../lib/api';
+import { BrandMark } from '../components/BrandMark';
 import { IconLock } from '../components/icons';
 
 export default function Login({ version, onSuccess }: { version: string | null; onSuccess: () => void }) {
@@ -31,9 +32,7 @@ export default function Login({ version, onSuccess }: { version: string | null; 
     <div className="login">
       <form className="login__card" onSubmit={(event) => void submit(event)} aria-labelledby="login-title">
         <span className="brand__logo login__logo" aria-hidden="true">
-          <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
-            <path d="M18 40V24M27 44V20M36 38V26M45 42V22" stroke="currentColor" strokeWidth="6" strokeLinecap="round" />
-          </svg>
+          <BrandMark size={36} />
         </span>
         <h1 className="login__title" id="login-title">
           LiveLoom Recorder

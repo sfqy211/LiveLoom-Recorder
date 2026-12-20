@@ -1,5 +1,6 @@
 import { cn } from '../lib/cn';
 import { THEME_LABEL, type Theme } from '../lib/theme';
+import { BrandMark } from './BrandMark';
 import { IconLogout, IconMoon, IconRefresh, IconSun } from './icons';
 
 export interface HeaderProps {
@@ -41,9 +42,7 @@ export default function Header({
       <div className="app-header__inner">
         <div className="brand">
           <span className="brand__logo" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 64 64" fill="none">
-              <path d="M18 40V24M27 44V20M36 38V26M45 42V22" stroke="currentColor" strokeWidth="6" strokeLinecap="round" />
-            </svg>
+            <BrandMark size={24} />
           </span>
           <h1 className="brand__title">
             LiveLoom Recorder<span className="brand__subtitle">节点控制台</span>

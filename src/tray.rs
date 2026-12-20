@@ -129,23 +129,18 @@ pub fn spawn_tray(port: u16, shutdown: Arc<Notify>) -> TrayHandle {
 
 /// 生成托盘图标的像素（RGBA，每个像素 4 字节，行优先，左上角起）。
 ///
-/// 一块圆角方块，上面是三横三竖交织的「线」——织机上经纬交错的样子。
-/// 四周留一圈透明边：小尺寸图标贴边会显得很挤。
+/// 与万象台 / 控制台 favicon 同一份 LiveLoom 标记：品牌蓝圆角方块上
+/// 五根微微倾斜的白色竖条，中间最高、向两侧渐淡。四周留一圈透明边：
+/// 小尺寸图标贴边会显得很挤。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn icon_pixels(size: u32) -> Vec<u8> {
     /// 每个像素采样的子样本数（每边）。
     const SAMPLES: u32 = 4;
 
     let size_f = size as f32;
-    // 外面留 1/16 的透明边。
+    // 透明边占 1/16，剩下的区域映射到 32×32 的 favicon 画布。
     let margin = size_f / 16.0;
-    let (left, top) = (margin, margin);
-    let (right, bottom) = (size_f - margin, size_f - margin);
-    // 圆角半径取边长的 22%。
-    let radius = size_f * 0.22;
-    // 线画在 22%、50%、78% 三条等分线上，粗细为边长的 9%。
-    let threads = [0.22, 0.50, 0.78];
-    let thread_width = size_f * 0.09;
+    let tile = size_f - margin * 2.0;
 
     let mut rgba = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
@@ -156,17 +151,7 @@ pub fn icon_pixels(size: u32) -> Vec<u8> {
                 for sample_x in 0..SAMPLES {
                     let px = x as f32 + (sample_x as f32 + 0.5) / SAMPLES as f32;
                     let py = y as f32 + (sample_y as f32 + 0.5) / SAMPLES as f32;
-                    let (color, alpha) = sample_icon(
-                        px,
-                        py,
-                        left,
-                        top,
-                        right,
-                        bottom,
-                        radius,
-                        &threads,
-                        thread_width,
-                    );
+                    let (color, alpha) = sample_icon(px, py, margin, tile);
                     sum[0] += color[0] * alpha;
                     sum[1] += color[1] * alpha;
                     sum[2] += color[2] * alpha;
@@ -196,59 +181,68 @@ pub fn icon_pixels(size: u32) -> Vec<u8> {
     rgba
 }
 
-/// 圆角方块内某一点的颜色与覆盖率（0–1）。方块外完全透明。
+/// 五根竖条在 24×24 BrandMark 坐标系里的位置与不透明度。
+/// 与 `web/src/components/BrandMark.tsx` / `favicon.svg` 同源。
 #[cfg_attr(not(windows), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn sample_icon(
-    px: f32,
-    py: f32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-    threads: &[f32],
-    thread_width: f32,
-) -> ([f32; 3], f32) {
-    const BACKGROUND: [f32; 3] = [0.984, 0.447, 0.600];
-    const HORIZONTAL: [f32; 3] = [1.000, 0.980, 0.949];
-    const VERTICAL: [f32; 3] = [0.118, 0.133, 0.208];
+const BARS: [(f32, f32, f32, f32, f32); 5] = [
+    (2.4, 5.0, 7.0, 17.0, 0.45),
+    (6.55, 9.15, 4.0, 20.0, 0.7),
+    (10.7, 13.3, 1.0, 23.0, 1.0),
+    (14.85, 17.45, 4.0, 20.0, 0.7),
+    (19.0, 21.6, 7.0, 17.0, 0.45),
+];
 
-    // 到方块边缘的有符号距离：负数在里面。四个圆角单独算。
-    let corner_x = (left + radius - px).max(px - (right - radius));
-    let corner_y = (top + radius - py).max(py - (bottom - radius));
-    let inside = if corner_x > 0.0 && corner_y > 0.0 {
-        // 圆角区域：到圆心的距离不超过半径。
-        corner_x * corner_x + corner_y * corner_y <= radius * radius
+/// 32×32 画布内某一点的颜色与覆盖率（0–1）。圆角方块外完全透明。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sample_icon(px: f32, py: f32, margin: f32, tile: f32) -> ([f32; 3], f32) {
+    const BACKGROUND: [f32; 3] = [0.0431, 0.5176, 0.9961]; // #0b84fe
+    const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
+    // favicon 的 transform：在 32×32 画布里把 24×24 的条组放大 1.1 并居中，
+    // 再绕 (12, 12) 斜切 -8°。下面按逆变换把采样点转回条组坐标。
+    let inv_scale = 1.0 / 1.1;
+    let offset = (32.0 - 24.0 * 1.1) / 2.0; // 2.8
+    let skew_tan = (-8.0_f32).to_radians().tan();
+
+    // 归一化到 32×32 favicon 画布。
+    let u = (px - margin) / tile * 32.0;
+    let v = (py - margin) / tile * 32.0;
+
+    // 圆角半径 8（25%）：四个角用圆弧判断。
+    const HALF: f32 = 16.0;
+    const RADIUS: f32 = 8.0;
+    let dx = (u - HALF).abs();
+    let dy = (v - HALF).abs();
+    let inside = if u < 0.0 || u > 32.0 || v < 0.0 || v > 32.0 {
+        false
+    } else if dx > HALF - RADIUS && dy > HALF - RADIUS {
+        let cx = dx - (HALF - RADIUS);
+        let cy = dy - (HALF - RADIUS);
+        cx * cx + cy * cy <= RADIUS * RADIUS
     } else {
-        px >= left && px <= right && py >= top && py <= bottom
+        true
     };
     if !inside {
         return (BACKGROUND, 0.0);
     }
-    // 离哪条横线、哪条竖线最近。
-    let nearest = |position: f32| -> (usize, f32) {
-        threads
-            .iter()
-            .enumerate()
-            .map(|(index, thread)| (index, (position - (left + thread * (right - left))).abs()))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap_or((0, f32::MAX))
-    };
-    let (row, distance_y) = nearest(py);
-    let (column, distance_x) = nearest(px);
-    let half = thread_width / 2.0;
-    let on_horizontal = distance_y <= half;
-    let on_vertical = distance_x <= half;
-    let color = match (on_horizontal, on_vertical) {
-        // 交点处轮流上下：这个交点横线压住竖线，下个交点换过来，这才是「织」。
-        (true, true) if (row + column) % 2 == 0 => HORIZONTAL,
-        (true, true) => VERTICAL,
-        (true, false) => HORIZONTAL,
-        (false, true) => VERTICAL,
-        (false, false) => BACKGROUND,
-    };
-    (color, 1.0)
+
+    // 逆变换：32×32 → 24×24 条组坐标。
+    let by = (v - offset) * inv_scale;
+    let bx = (u - offset) * inv_scale - (by - 12.0) * skew_tan;
+
+    for &(x0, x1, y0, y1, opacity) in &BARS {
+        if bx >= x0 && bx <= x1 && by >= y0 && by <= y1 {
+            let blend = |base: f32, top: f32| base * (1.0 - opacity) + top * opacity;
+            return (
+                [
+                    blend(BACKGROUND[0], WHITE[0]),
+                    blend(BACKGROUND[1], WHITE[1]),
+                    blend(BACKGROUND[2], WHITE[2]),
+                ],
+                1.0,
+            );
+        }
+    }
+    (BACKGROUND, 1.0)
 }
 
 #[cfg(windows)]
@@ -534,37 +528,30 @@ mod tests {
         for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
             assert_eq!(pixel(x, y)[3], 0, "角 ({x}, {y}) 应该是透明的");
         }
-        // 正中心不透明，且是某条线或背景的颜色（三者都是不透明的纯色）。
-        let center = pixel(16, 16);
-        assert_eq!(center[3], 255);
-        // 中间那条竖线（x = 50%）在没有横线的位置应该是深蓝。
-        let vertical = pixel(16, 10);
-        assert_eq!(vertical, [30, 34, 53, 255]);
-        // 中间那条横线在没有竖线的位置应该是米白。
-        let horizontal = pixel(10, 16);
-        assert_eq!(horizontal, [255, 250, 242, 255]);
-        // 既不在横线上也不在竖线上：背景粉。
-        let background = pixel(12, 4);
-        assert_eq!(background, [251, 114, 153, 255]);
+        // 正中心落在最高那根白条上：纯白、不透明。
+        assert_eq!(pixel(16, 16), [255, 255, 255, 255]);
+        // 靠左上角在圆角方块内、且不在条上：品牌蓝 #0b84fe。
+        assert_eq!(pixel(4, 4), [11, 132, 254, 255]);
+        // 最左侧条（不透明度 0.45）：白色以 0.45 叠在品牌蓝上。
+        let left_bar = pixel(8, 16);
+        assert_eq!(left_bar[3], 255);
+        assert!((left_bar[0] as i32 - 121).abs() <= 2, "{left_bar:?}");
+        assert!((left_bar[1] as i32 - 187).abs() <= 2, "{left_bar:?}");
+        assert!((left_bar[2] as i32 - 254).abs() <= 2, "{left_bar:?}");
     }
 
     #[test]
-    fn threads_alternate_over_and_under_at_intersections() {
-        let size = 100.0;
-        let (left, top, right, bottom) = (0.0, 0.0, size, size);
-        let threads = [0.22, 0.50, 0.78];
-        let width = 9.0;
-        let at =
-            |x: f32, y: f32| sample_icon(x, y, left, top, right, bottom, 22.0, &threads, width);
-        let horizontal = [1.0, 0.980, 0.949];
-        let vertical = [0.118, 0.133, 0.208];
-        // (0,0) 号交点：横线在上面；(0,1) 号交点：竖线在上面。
-        assert_eq!(at(22.0, 22.0).0, horizontal);
-        assert_eq!(at(50.0, 22.0).0, vertical);
-        assert_eq!(at(78.0, 22.0).0, horizontal);
-        assert_eq!(at(22.0, 50.0).0, vertical);
-        // 方块之外透明。
-        assert_eq!(at(-1.0, 5.0).1, 0.0);
-        assert_eq!(at(5.0, 101.0).1, 0.0);
+    fn brand_mark_is_centered_and_skewed_like_the_favicon() {
+        // 画布坐标直接抽样：中心 (16,16) 在中央白条上。
+        let (center, alpha) = sample_icon(16.0, 16.0, 0.0, 32.0);
+        assert_eq!(alpha, 1.0);
+        assert_eq!(center, [1.0, 1.0, 1.0]);
+        // skewX(-8) 让顶部向右偏：(24×24 里的 (12, 1)) 落在 32×32 的 x≈17.7。
+        let (top_bar, alpha) = sample_icon(17.7, 4.2, 0.0, 32.0);
+        assert_eq!(alpha, 1.0);
+        assert_eq!(top_bar, [1.0, 1.0, 1.0]);
+        // 方块之外与圆角外侧透明。
+        assert_eq!(sample_icon(-1.0, 16.0, 0.0, 32.0).1, 0.0);
+        assert_eq!(sample_icon(1.0, 1.0, 0.0, 32.0).1, 0.0);
     }
 }
