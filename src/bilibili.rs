@@ -88,6 +88,8 @@ async fn room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
     } else {
         None
     };
+    // 主播所属公会（LAPLACE 的 guildInfo）。查询失败不影响录制，只是不带这个字段。
+    let guild = crate::guild::lookup(&api.client, &uid).await;
     Ok((
         Room {
             streamer_uid: uid,
@@ -101,6 +103,7 @@ async fn room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
             live_start_ms: anchor,
             cover_url: info.room.cover,
             avatar_url: info.room.avatar,
+            guild,
         },
         !info.is_live,
     ))

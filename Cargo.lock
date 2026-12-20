@@ -1352,9 +1352,9 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "liveloom-contract"
-version = "0.1.2"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175d0d751aa94623514201f1950153cb0d03244d468bd6b63d37d153c77c564a"
+checksum = "f2b730a5fcb3b1b1aeac2f34ebf0ed76ed6c507ab64413ed02a28f382879304c"
 dependencies = [
  "danmaku-kit",
  "serde",

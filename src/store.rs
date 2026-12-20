@@ -243,6 +243,7 @@ impl Store {
             streamer_name: room.streamer_name,
             cover_url: room.cover_url,
             avatar_url: room.avatar_url,
+            guild: room.guild,
             live_start_ms: room
                 .live_start_ms
                 .context("unresolved item in upload queue")?,
@@ -419,6 +420,7 @@ mod tests {
             live_start_ms: Some(1_800_000_000_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         // 同一个 message id、不同正文：两个节点给出的内容冲突，必须都保留到
         // 上传阶段，由云端拒绝整批。
@@ -460,6 +462,7 @@ mod tests {
             live_start_ms: Some(1_800_000_000_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         let room_b = Room {
             room_id: "1002".into(),
@@ -469,6 +472,7 @@ mod tests {
             live_start_ms: Some(1_800_000_100_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         // 交替写入两个房间的事件
         store.record(&room_a, false, Item::Event(event(1, "A1")))?;
@@ -503,6 +507,7 @@ mod tests {
             live_start_ms: Some(1_800_000_000_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         // 每条约 2KB 正文，512KB 上限下不该一次全塞进去。
         let big = "x".repeat(2_000);
@@ -537,6 +542,7 @@ mod tests {
             live_start_ms: Some(1_800_000_000_000),
             cover_url: Some("https://i0.hdslb.com/bfs/live/cover.jpg".into()),
             avatar_url: Some("https://i1.hdslb.com/bfs/face/avatar.jpg".into()),
+            guild: Some(Some("八木百货".into())),
         };
         store.record(&room, false, Item::Event(event(7_300_000_000_001, "x")))?;
         let (_, body) = store.next_batch()?.expect("batch");
@@ -549,6 +555,7 @@ mod tests {
             batch.avatar_url.as_deref(),
             Some("https://i1.hdslb.com/bfs/face/avatar.jpg")
         );
+        assert_eq!(batch.guild, Some(Some("八木百货".to_string())));
 
         // 回放/老库没有两个字段时，序列化结果里不出现它们，服务端按缺省保留原值。
         let legacy = Room {
@@ -559,12 +566,42 @@ mod tests {
             live_start_ms: Some(1_800_000_100_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         store.record(&legacy, false, Item::Event(event(7_300_000_000_002, "y")))?;
         let (_, body) = store.next_batch()?.expect("legacy batch");
         let value: serde_json::Value = serde_json::from_str(&body)?;
         assert!(value.get("cover_url").is_none());
         assert!(value.get("avatar_url").is_none());
+        assert!(value.get("guild").is_none());
+        Ok(())
+    }
+
+    /// 三态公会字段：查无公会时序列化为显式 null，和「没查（字段缺省）」区分开。
+    #[test]
+    fn batches_carry_three_state_guild() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let mut room = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
+            guild: Some(None),
+        };
+        store.record(&room, false, Item::Event(event(7_300_000_000_010, "x")))?;
+        let (_, body) = store.next_batch()?.expect("batch");
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(value.get("guild"), Some(&serde_json::Value::Null));
+
+        room.guild = None;
+        store.record(&room, false, Item::Event(event(7_300_000_000_011, "y")))?;
+        let (_, body) = store.next_batch()?.expect("batch");
+        let value: serde_json::Value = serde_json::from_str(&body)?;
+        assert!(value.get("guild").is_none());
         Ok(())
     }
 }

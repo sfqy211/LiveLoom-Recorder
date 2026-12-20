@@ -23,6 +23,22 @@ pub struct Room {
     /// 主播头像（B 站 `face`）。供归档写到主播档案上。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// 主播所属公会（LAPLACE `guildInfo` 最新一条），三态：缺省 = 没查到；
+    /// `None` 包在 `Some` 里 = 查到了但该主播没有公会；`Some(Some(name))` = 有公会。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::capture::double_option"
+    )]
+    pub guild: Option<Option<String>>,
+}
+
+/// serde 默认会把 JSON `null` 解析成外层 `None`，三态字段的「缺省」和「显式 null」就分不开了。
+pub fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub fn number(value: &Value) -> Option<i64> {
@@ -515,6 +531,7 @@ mod tests {
             live_start_ms: Some(1_800_000_000_000),
             cover_url: None,
             avatar_url: None,
+            guild: None,
         };
         capture.room = Some(room.clone());
 

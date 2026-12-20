@@ -20,7 +20,7 @@ clap = { version = "4", features = ["derive", "env"] }
 danmaku-kit = { version = "=0.2.1", features = ["bili-api"] }
 futures-util = "0.3"
 image = "0.25"
-liveloom-contract = "=0.1.2"
+liveloom-contract = "=0.1.4"
 md-5 = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

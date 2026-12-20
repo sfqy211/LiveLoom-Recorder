@@ -1,5 +1,6 @@
 mod bilibili;
 mod capture;
+mod guild;
 mod scheduler;
 mod store;
 
