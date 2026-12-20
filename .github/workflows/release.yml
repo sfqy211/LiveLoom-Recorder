@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - master
     tags:
       - "v*"
   workflow_dispatch:
@@ -10,9 +12,60 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: Detect Version & Release Need
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: meta
+        name: Read Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "无法从 Cargo.toml 读取版本号" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          should_build=false
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            should_build=true
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            if [ "${GITHUB_REF_NAME}" != "${tag}" ]; then
+              echo "标签 ${GITHUB_REF_NAME} 与 Cargo.toml 版本 ${version} 不一致，请先同步版本号" >&2
+              exit 1
+            fi
+            should_build=true
+          else
+            # master 分支推送：只有该版本的发布标签还不存在（即版本号刚变更）时才打包发布。
+            if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "标签 ${tag} 已存在，版本号未变更，跳过打包发布。"
+            else
+              echo "检测到新版本 ${tag}，开始自动打包发布。"
+              should_build=true
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${should_build}" >> "$GITHUB_OUTPUT"
+
   docker:
     name: Build & Push Linux Docker Image
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +75,6 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -33,14 +85,15 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=v${{ needs.prepare.outputs.version }}
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest
 
       - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -48,6 +101,8 @@ jobs:
 
   windows:
     name: Build Windows Native Package (No WebView)
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -76,19 +131,124 @@ jobs:
 
       - name: Package portable zip & setup installer
         shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $version = "${{ github.ref_name }}".TrimStart("v")
-          if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
-          $env:LIVELOOM_VERSION = $version
-          powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Version $version -SkipWeb
+          $env:LIVELOOM_VERSION = $env:VERSION
+          powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Version $env:VERSION -SkipWeb
+          Get-ChildItem dist\windows\* -File | Where-Object { $_.Extension -in '.zip', '.exe' } | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Set-Content -Encoding ASCII -LiteralPath "$($_.FullName).sha256"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
           name: liveloom-recorder-windows-x64
           path: dist/windows/*
+          if-no-files-found: error
 
-      - name: Attach Windows assets to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  linux:
+    name: Build Linux Binary (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
         with:
-          files: dist/windows/*
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded Web console
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package tarball & checksum
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          out="dist/linux"
+          mkdir -p "$out"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          cp target/release/liveloom-recorder "$stage/liveloom-recorder"
+          cp README.md LICENSE "$stage/"
+          chmod 755 "$stage/liveloom-recorder"
+          archive="$out/LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz"
+          tar -C "$stage" -czf "$PWD/$archive" liveloom-recorder README.md LICENSE
+          (cd "$out" && sha256sum "LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz" > "LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liveloom-recorder-linux-${{ matrix.arch }}
+          path: dist/linux/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, docker, windows, linux]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          cat > release-notes.md <<EOF
+          ## LiveLoom Recorder ${TAG}
+
+          本版本由 GitHub Actions 在检测到版本号更新后自动打包发布。
+
+          ### 下载
+          - Windows 安装包：\`LiveLoom-Recorder-${VERSION}-windows-x64-setup.exe\`（免管理员权限，原生无 WebView）
+          - Windows 绿色便携包：\`LiveLoom-Recorder-${VERSION}-windows-x64-portable.zip\`
+          - Linux x86_64：\`LiveLoom-Recorder-${VERSION}-linux-x86_64.tar.gz\`
+          - Linux aarch64：\`LiveLoom-Recorder-${VERSION}-linux-aarch64.tar.gz\`
+          - Docker 镜像：\`ghcr.io/${{ github.repository }}:${TAG}\` 或 \`:latest\`
+
+          已安装的节点可在控制台「设置 → 版本与自动更新」中检查更新；开启自动更新的节点会自动下载对应平台包、校验 SHA-256、替换程序并重启。
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$TARGET_SHA" \
+              --title "$TAG" \
+              --notes-file release-notes.md \
+              --latest
+          fi
