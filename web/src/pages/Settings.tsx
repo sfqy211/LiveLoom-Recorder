@@ -5,7 +5,7 @@ import { Button } from '../components/Button';
 import { Card, CardHeader, InfoNotice, PageHeader } from '../components/Layout';
 import { Skeleton } from '../components/Feedback';
 import { Switch } from '../components/Switch';
-import { IconAlert, IconCheck, IconChevronDown, IconInfo, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconZap } from '../components/icons';
+import { IconAlert, IconCheck, IconChevronDown, IconInfo, IconKey, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconUsers, IconZap } from '../components/icons';
 import { useToast } from '../components/Toast';
 import { useNow, useRefreshToken } from '../hooks/usePolling';
 import { api, errorMessage } from '../lib/api';
@@ -379,6 +379,10 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [hubBusy, setHubBusy] = useState<'test' | 'sync' | null>(null);
   const [hubResult, setHubResult] = useState<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  // 中心站账号登录并绑定设备：密码与邀请码只留在本地状态，绑定成功后立即清空。
+  const [bind, setBind] = useState({ username: '', password: '', device_name: '', invitation: '' });
+  const [bindError, setBindError] = useState<string | null>(null);
+  const [binding, setBinding] = useState(false);
   // 管线连接测试：同一时刻只跑一个，ASR 与 AI 各留一条内联结果。
   const [pipelineBusy, setPipelineBusy] = useState<TestKind | null>(null);
   const [testResults, setTestResults] = useState<Record<TestKind, TestResultState | null>>({ asr: null, ai: null });
@@ -503,6 +507,66 @@ export default function Settings({ refreshToken, health }: PageProps) {
 
   const hubConfigured = Boolean(saved && (saved.server_url || saved.socket_path));
   const bothTargets = Boolean(form?.server_url.trim() && form?.socket_path.trim());
+
+  function updateBind<K extends keyof typeof bind>(key: K, value: string): void {
+    setBind((prev) => ({ ...prev, [key]: value }));
+    if (bindError) setBindError(null);
+  }
+
+  /**
+   * 用中心站账号登录并绑定这台设备：后端调用 /api/v1/recorder/login，
+   * 自动保存中心站地址和签发的设备凭据（node_token），页面用返回的完整设置刷新。
+   */
+  async function bindDevice(): Promise<void> {
+    if (!form || binding) return;
+    const serverUrl = form.server_url.trim();
+    if (!serverUrl) {
+      setBindError('请先在上方填写中心站地址（HTTPS 地址，或本机回环 HTTP 地址）');
+      document.getElementById(FIELD_ID.server_url)?.focus();
+      return;
+    }
+    if (!bind.username.trim()) {
+      setBindError('请填写中心站账号');
+      document.getElementById('set-bind-username')?.focus();
+      return;
+    }
+    if (!bind.password) {
+      setBindError('请填写中心站账号密码');
+      document.getElementById('set-bind-password')?.focus();
+      return;
+    }
+    if (!bind.device_name.trim()) {
+      setBindError('请填写设备名称（用于在中心站「我的设备」里辨认这台机器）');
+      document.getElementById('set-bind-device-name')?.focus();
+      return;
+    }
+    setBinding(true);
+    setBindError(null);
+    try {
+      const username = bind.username.trim();
+      const deviceName = bind.device_name.trim();
+      const result = await api.hub.deviceLogin({
+        server_url: serverUrl,
+        username,
+        password: bind.password,
+        device_name: deviceName,
+        invitation: bind.invitation.trim() || undefined,
+      });
+      // 绑定成功后后端已保存中心站地址与设备令牌；拿返回的完整设置刷新表单（与「保存设置」一致）。
+      applyLoaded(result);
+      setBind({ username: '', password: '', device_name: '', invitation: '' });
+      setSavedAt(Date.now());
+      toast.success(
+        `已绑定中心站账号 ${result.device?.account_username ?? username}（设备「${result.device?.name ?? deviceName}」）`,
+      );
+    } catch (error) {
+      const text = errorMessage(error);
+      setBindError(text);
+      toast.error(text);
+    } finally {
+      setBinding(false);
+    }
+  }
 
   function setTestResult(kind: TestKind, next: Omit<TestResultState, 'seq'> | null): void {
     // 序号在 updater 外面算好，保持 updater 是纯函数。
@@ -711,6 +775,109 @@ export default function Settings({ refreshToken, health }: PageProps) {
               checked={form.hub_default_rooms_enabled}
               onChange={(next) => update('hub_default_rooms_enabled', next)}
             />
+          </Card>
+
+          <Card className="settings-section">
+            <CardHeader
+              title={
+                <span className="section-title">
+                  <span className="section-title__icon" aria-hidden="true">
+                    <IconUsers size={16} />
+                  </span>
+                  中心站账号与设备绑定
+                </span>
+              }
+              description="用万象台账号登录并自动为这台机器签发设备凭据。绑定后无需手工复制节点令牌，采集到的弹幕、字幕与 AI 报告都会归到该账号名下。"
+              actions={
+                saved?.device ? (
+                  <Badge tone="ok" dot>
+                    已绑定
+                  </Badge>
+                ) : (
+                  <Badge tone="muted" outline>
+                    未绑定
+                  </Badge>
+                )
+              }
+            />
+            {saved?.device ? (
+              <div className="notice notice--ok" role="status">
+                <IconCheck size={16} />
+                <span className="notice__text">
+                  已绑定账号 <strong>{saved.device.account_username}</strong> · 设备「{saved.device.name}」 · 设备 ID{' '}
+                  <code>{saved.device.id}</code> · 绑定于 {formatRelative(saved.device.bound_at_ms, now)}
+                </span>
+              </div>
+            ) : (
+              <p className="section-note">
+                还没有通过账号绑定设备。可以继续在上方手动填写节点令牌，或者在下面用万象台账号一键绑定。
+              </p>
+            )}
+            <InfoNotice tone="info">
+              使用上方当前填写的<strong>中心站地址</strong>。首次注册贡献者账号需要超级管理员生成的邀请码（24 小时内限用一次）；
+              已有账号请清空邀请码直接登录。每次绑定都会在中心站「我的设备」里新增一台设备，旧设备可随时撤销。
+            </InfoNotice>
+
+            <div className="form-grid form-grid--wide">
+              <TextField
+                id="set-bind-username"
+                label="中心站账号"
+                value={bind.username}
+                onChange={(value) => updateBind('username', value)}
+                placeholder="例如 helper"
+                autoComplete="username"
+                hint="万象台网页登录使用的用户名（2–40 个字符，字母、数字、-、_ 或 .）。"
+              />
+              <TextField
+                id="set-bind-password"
+                label="中心站密码"
+                type="password"
+                value={bind.password}
+                onChange={(value) => updateBind('password', value)}
+                placeholder="至少 12 位"
+                autoComplete="current-password"
+              />
+            </div>
+            <div className="form-grid form-grid--wide">
+              <TextField
+                id="set-bind-device-name"
+                label="设备名称"
+                value={bind.device_name}
+                onChange={(value) => updateBind('device_name', value)}
+                placeholder="例如：家里的 Windows 主机"
+                hint="1–80 个字符，用于在中心站「我的设备」里辨认这台机器。"
+              />
+              <TextField
+                id="set-bind-invitation"
+                label="邀请码（选填）"
+                mono
+                value={bind.invitation}
+                onChange={(value) => updateBind('invitation', value)}
+                placeholder="首次注册新账号时填写"
+                hint="仅首次注册贡献者账号需要，由中心站超级管理员生成；已有账号留空。"
+              />
+            </div>
+            {bindError && (
+              <div className="notice notice--danger" role="alert">
+                <IconAlert size={16} />
+                <span className="notice__text">{bindError}</span>
+              </div>
+            )}
+            {dirty && (
+              <p className="section-note">绑定成功后会立即保存中心站地址与设备凭据；当前未保存的其他修改会被已保存值覆盖。</p>
+            )}
+            <div className="settings-bind-actions">
+              <Button
+                variant="primary"
+                icon={<IconKey size={16} />}
+                loading={binding}
+                disabled={binding}
+                onClick={() => void bindDevice()}
+              >
+                {saved?.device ? '重新登录并绑定设备' : '登录并绑定设备'}
+              </Button>
+              <span className="field__hint">密码只用于这一次登录，不会保存到本地。</span>
+            </div>
           </Card>
 
           <Card className="settings-section">

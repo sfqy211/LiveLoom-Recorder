@@ -123,6 +123,24 @@ export interface AiAnalysisSettings {
   max_chat_tokens_per_session: number;
 }
 
+/** 通过中心站账号登录并绑定的设备信息。凭据本身只保留在后端，不回传浏览器。 */
+export interface BoundDevice {
+  id: string;
+  name: string;
+  account_username: string;
+  bound_at_ms: number;
+}
+
+/** `POST /api/v1/hub/device-login`：用中心站账号登录并签发一台新设备凭据。 */
+export interface HubDeviceLoginRequest {
+  server_url: string;
+  username: string;
+  password: string;
+  device_name: string;
+  /** 首次注册新账号的邀请码（选填，已有账号留空）。 */
+  invitation?: string;
+}
+
 export interface SettingsResponse {
   server_url: string | null;
   socket_path: string | null;
@@ -135,6 +153,8 @@ export interface SettingsResponse {
     audio_subtitle: AudioSubtitleSettings;
     ai_analysis: AiAnalysisSettings;
   };
+  /** 账号绑定的设备元信息；手工填写令牌或未绑定时为 null。旧版节点不下发。 */
+  device?: BoundDevice | null;
 }
 
 export interface SettingsUpdateRequest {

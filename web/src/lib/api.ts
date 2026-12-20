@@ -7,6 +7,7 @@ import type {
   AuthStatusResponse,
   FlushResponse,
   HealthResponse,
+  HubDeviceLoginRequest,
   HubSyncResponse,
   HubTestResponse,
   LogsResponse,
@@ -119,6 +120,9 @@ export const api = {
   hub: {
     test: () => request<HubTestResponse>('/hub/test', { method: 'POST' }),
     sync: () => request<HubSyncResponse>('/hub/sync', { method: 'POST' }),
+    /** 用中心站账号登录并绑定一台设备；返回保存后的完整设置（含 device 元信息）。 */
+    deviceLogin: (body: HubDeviceLoginRequest) =>
+      request<SettingsResponse>('/hub/device-login', { method: 'POST', body: JSON.stringify(body) }),
   },
 
   pipeline: {

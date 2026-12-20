@@ -557,6 +557,12 @@
   border-color: color-mix(in srgb, var(--ok) 32%, transparent);
 }
 
+.notice--danger {
+  --tone: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+}
+
 /* --------------------------------------------------------------------------
    空状态与骨架屏
    -------------------------------------------------------------------------- */
