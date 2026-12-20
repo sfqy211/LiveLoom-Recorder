@@ -1,26 +1,39 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 
 import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
-import { Avatar } from '../components/Data';
+import { Avatar, Kv } from '../components/Data';
 import { EmptyState } from '../components/Feedback';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Card, PageHeader, StaleNotice, TableSkeleton, UpdatedAt } from '../components/Layout';
 import { Switch } from '../components/Switch';
-import { IconAlert, IconExternal, IconPlus, IconRadio, IconRefresh, IconTrash } from '../components/icons';
+import { IconAlert, IconExternal, IconPlus, IconRadio, IconRefresh, IconSliders, IconSparkles, IconTrash } from '../components/icons';
 import { useToast } from '../components/Toast';
 import { useNow, usePolling, useRefreshToken } from '../hooks/usePolling';
 import { api, errorMessage } from '../lib/api';
 import { cn } from '../lib/cn';
-import { formatRelative } from '../lib/format';
-import { isCapturing, parseRoomInput, roomDisplayName, roomPhaseMeta, roomSourceMeta } from '../lib/labels';
+import { formatCompact, formatMinutes, formatNumber, formatRelative } from '../lib/format';
+import {
+  isCapturing,
+  OVERRIDE_OPTIONS,
+  parseRoomInput,
+  pipelineStageMeta,
+  roomDisplayName,
+  roomOverrideHint,
+  roomOverrideLabel,
+  roomPhaseMeta,
+  roomSourceMeta,
+  type RoomOverride,
+} from '../lib/labels';
 import type { PageProps } from '../lib/page';
 import { navigate, useIntent } from '../lib/router';
-import type { RoomItem } from '../lib/types';
+import type { PipelineRoomStatus, RoomItem, RoomPatch } from '../lib/types';
 
 const ROOM_POLL_MS = 5000;
 /** 从别的页面跳过来时，目标行的高亮停留时间。 */
 const HIGHLIGHT_MS = 3200;
+/** Toast 里展示解析摘要的上限，免得一整篇报告糊满屏幕。 */
+const SUMMARY_LIMIT = 120;
 
 const EMPTY_ROOMS: readonly RoomItem[] = [];
 
@@ -33,6 +46,14 @@ const FILTERS: ReadonlyArray<{ id: RoomFilter; label: string }> = [
   { id: 'hub', label: '中心站默认' },
   { id: 'local', label: '本地添加' },
 ];
+
+/** 房间级管线开关落在 `RoomItem` 的哪两个字段上。 */
+type OverrideKey = 'audio_subtitle_enabled' | 'ai_analysis_enabled';
+
+const OVERRIDE_META: Readonly<Record<OverrideKey, { label: string; capability: string }>> = {
+  audio_subtitle_enabled: { label: '字幕识别', capability: '运行字幕识别' },
+  ai_analysis_enabled: { label: 'AI 解析', capability: '运行 AI 解析' },
+};
 
 function matchesFilter(room: RoomItem, filter: RoomFilter): boolean {
   switch (filter) {
@@ -48,6 +69,32 @@ function matchesFilter(room: RoomItem, filter: RoomFilter): boolean {
     default:
       return true;
   }
+}
+
+/** 往「正在处理中的房间 id」集合里加一个 / 删一个。 */
+function setMembership(setter: Dispatch<SetStateAction<ReadonlySet<number>>>, roomId: number, on: boolean): void {
+  setter((prev) => {
+    const next = new Set(prev);
+    if (on) next.add(roomId);
+    else next.delete(roomId);
+    return next;
+  });
+}
+
+function truncate(text: string, limit: number): string {
+  const chars = [...text];
+  return chars.length > limit ? `${chars.slice(0, limit).join('')}…` : text;
+}
+
+/**
+ * 「立即解析」现在能不能用。能用返回 null，否则返回给用户看的原因。
+ * 按钮始终可点，不能用时点一下把原因说清楚，并顺手展开管线设置。
+ */
+function analyzeBlockReason(room: RoomItem): string | null {
+  if (!room.enabled) return '房间已暂停：重新启用后才能触发 AI 解析';
+  if (room.pipeline?.ai_analysis_active || room.ai_analysis_enabled === true) return null;
+  if (room.ai_analysis_enabled === false) return '这个房间已单独关闭 AI 解析：在管线设置里改回「跟随全局」或「强制开启」';
+  return 'AI 解析尚未启用：在「节点与管线设置」里打开全局开关，或在这个房间的管线设置里选择「强制开启」';
 }
 
 export default function Rooms({ refreshToken }: PageProps) {
@@ -69,6 +116,9 @@ export default function Rooms({ refreshToken }: PageProps) {
   const [pending, setPending] = useState<ReadonlySet<number>>(() => new Set());
   const [deleteTarget, setDeleteTarget] = useState<RoomItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // 阶段二：展开着管线设置的行、正在「立即解析」的行。
+  const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
+  const [analyzing, setAnalyzing] = useState<ReadonlySet<number>>(() => new Set());
 
   useEffect(() => {
     if (highlight === null) return;
@@ -95,12 +145,7 @@ export default function Rooms({ refreshToken }: PageProps) {
   const visible = useMemo(() => rooms.filter((room) => matchesFilter(room, filter)), [rooms, filter]);
 
   const markPending = useCallback((roomId: number, on: boolean) => {
-    setPending((prev) => {
-      const next = new Set(prev);
-      if (on) next.add(roomId);
-      else next.delete(roomId);
-      return next;
-    });
+    setMembership(setPending, roomId, on);
   }, []);
 
   /** 就地改写列表里的一行：乐观更新时只改个别字段，成功后用后端返回的整行覆盖。 */
@@ -112,6 +157,16 @@ export default function Rooms({ refreshToken }: PageProps) {
     },
     [poll.setData],
   );
+
+  /** 展开 / 收起某一行的管线设置。 */
+  const toggleExpanded = useCallback((roomId: number) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(roomId)) next.delete(roomId);
+      else next.add(roomId);
+      return next;
+    });
+  }, []);
 
   async function submitAdd(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -159,6 +214,55 @@ export default function Rooms({ refreshToken }: PageProps) {
     }
   }
 
+  /** 房间级三态开关：null = 跟随全局，true / false = 这个房间单独指定。同样是乐观更新、失败回滚。 */
+  async function setOverride(room: RoomItem, key: OverrideKey, value: RoomOverride): Promise<void> {
+    const previous = room[key] ?? null;
+    if (previous === value) return;
+    const request: RoomPatch = key === 'audio_subtitle_enabled' ? { audio_subtitle_enabled: value } : { ai_analysis_enabled: value };
+    const change = (override: RoomOverride): Partial<RoomItem> =>
+      key === 'audio_subtitle_enabled' ? { audio_subtitle_enabled: override } : { ai_analysis_enabled: override };
+    markPending(room.room_id, true);
+    patchRoom(room.room_id, change(value));
+    try {
+      const result = await api.rooms.update(room.room_id, request);
+      patchRoom(room.room_id, result.room);
+      toast.success(`「${roomDisplayName(room)}」的${OVERRIDE_META[key].label}已设为${roomOverrideLabel(value)}`);
+    } catch (error) {
+      patchRoom(room.room_id, change(previous));
+      toast.error(errorMessage(error));
+    } finally {
+      markPending(room.room_id, false);
+    }
+  }
+
+  /** 立即对房间当前场次的字幕与弹幕做一次 AI 解析。 */
+  async function analyzeNow(room: RoomItem): Promise<void> {
+    const blocked = analyzeBlockReason(room);
+    if (blocked) {
+      toast.info(blocked);
+      // 用不了多半是因为开关没开：把管线设置展开，用户当场就能改。
+      if (room.enabled) setExpanded((prev) => new Set(prev).add(room.room_id));
+      return;
+    }
+    const name = roomDisplayName(room);
+    setMembership(setAnalyzing, room.room_id, true);
+    try {
+      const result = await api.rooms.analyzeNow(room.room_id);
+      const summary = result.report_summary?.trim();
+      if (result.ok) {
+        toast.success(summary ? truncate(`解析完成：${summary}`, SUMMARY_LIMIT) : result.message || `已对「${name}」完成一次 AI 解析`);
+      } else {
+        toast.error(result.message || `「${name}」解析失败`);
+      }
+      // 解析会刷新报告数与 Token 用量，静默回读一次。
+      void poll.refresh(true);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setMembership(setAnalyzing, room.room_id, false);
+    }
+  }
+
   async function remove(): Promise<void> {
     const target = deleteTarget;
     if (!target) return;
@@ -167,6 +271,7 @@ export default function Rooms({ refreshToken }: PageProps) {
     try {
       await api.rooms.remove(roomId);
       poll.setData((prev) => (prev ? { rooms: prev.rooms.filter((room) => room.room_id !== roomId) } : prev));
+      setMembership(setExpanded, roomId, false);
       toast.success(`已删除房间 ${roomDisplayName(target)}`);
     } catch (error) {
       toast.error(errorMessage(error));
@@ -184,7 +289,7 @@ export default function Rooms({ refreshToken }: PageProps) {
     <>
       <PageHeader
         title="采集房间"
-        description="要采集的直播间。可以手动添加，也可以在已连接中心站时同步默认房间。"
+        description="要采集的直播间。可以手动添加，也可以在已连接中心站时同步默认房间；字幕识别与 AI 解析可以按房间单独设置。"
         actions={<UpdatedAt at={poll.updatedAt} now={now} loading={poll.loading && poll.data === null} />}
       />
       <StaleNotice error={poll.error} hasData={poll.data !== null} onRetry={() => void poll.refresh(false)} />
@@ -314,7 +419,12 @@ export default function Rooms({ refreshToken }: PageProps) {
                 now={now}
                 highlight={room.room_id === highlight}
                 busy={pending.has(room.room_id)}
+                expanded={expanded.has(room.room_id)}
+                analyzing={analyzing.has(room.room_id)}
                 onToggle={() => void toggle(room)}
+                onAnalyze={() => void analyzeNow(room)}
+                onToggleExpand={() => toggleExpanded(room.room_id)}
+                onOverride={(key, value) => void setOverride(room, key, value)}
                 onDelete={() => setDeleteTarget(room)}
               />
             ))}
@@ -348,14 +458,26 @@ function RoomRow({
   now,
   highlight,
   busy,
+  expanded,
+  analyzing,
   onToggle,
+  onAnalyze,
+  onToggleExpand,
+  onOverride,
   onDelete,
 }: {
   room: RoomItem;
   now: number;
   highlight: boolean;
   busy: boolean;
+  /** 管线设置是否展开。 */
+  expanded: boolean;
+  /** 「立即解析」进行中。 */
+  analyzing: boolean;
   onToggle: () => void;
+  onAnalyze: () => void;
+  onToggleExpand: () => void;
+  onOverride: (key: OverrideKey, value: RoomOverride) => void;
   onDelete: () => void;
 }) {
   const rowRef = useRef<HTMLLIElement>(null);
@@ -370,9 +492,12 @@ function RoomRow({
   const name = roomDisplayName(room);
   // 设了备注时把主播名放在旁边，备注再怎么写都知道实际录的是谁。
   const streamer = room.remark?.trim() && room.streamer_name?.trim() && room.streamer_name.trim() !== name ? room.streamer_name.trim() : null;
+  const panelId = `room-${room.room_id}-pipeline`;
+  // 「立即解析」用不了时按钮不置灰，原因放在悬停提示里，点了再用 Toast 说明。
+  const analyzeReason = analyzeBlockReason(room);
 
   return (
-    <li ref={rowRef} id={`room-${room.room_id}`} className={cn('room-row', 'data-row', highlight && 'data-row--flash')}>
+    <li ref={rowRef} id={`room-${room.room_id}`} className={cn('room-row', 'data-row', highlight && 'data-row--flash', expanded && 'room-row--expanded')}>
       <div className="cell-identity">
         <Avatar src={room.avatar_url} name={room.streamer_name ?? room.remark} size={44} />
         <div className="cell-identity__text">
@@ -414,6 +539,7 @@ function RoomRow({
           )}
         </div>
         <RoomStatusDetail room={room} now={now} />
+        <RoomPipelineBadges pipeline={room.pipeline ?? null} />
       </div>
 
       <div className="cell-account" data-label="负责账号">
@@ -431,10 +557,34 @@ function RoomRow({
       </div>
 
       <div className="cell-actions cell-actions--end" data-label="操作">
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<IconSparkles size={14} />}
+          loading={analyzing}
+          onClick={onAnalyze}
+          title={analyzeReason ?? '立即用这个房间当前场次的字幕与弹幕做一次 AI 解析'}
+        >
+          立即解析
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          iconOnly
+          icon={<IconSliders size={16} />}
+          className={cn(expanded && 'btn--on')}
+          aria-expanded={expanded}
+          aria-controls={expanded ? panelId : undefined}
+          aria-label={`房间 ${room.room_id} 的管线设置`}
+          title="管线设置：这个房间的字幕识别 / AI 解析开关与运行统计"
+          onClick={onToggleExpand}
+        />
         <button type="button" className="icon-btn icon-btn--danger" title="删除房间" aria-label={`删除房间 ${room.room_id}`} disabled={busy} onClick={onDelete}>
           <IconTrash size={16} />
         </button>
       </div>
+
+      {expanded && <RoomPipelinePanel id={panelId} room={room} now={now} busy={busy} onOverride={onOverride} />}
     </li>
   );
 }
@@ -456,4 +606,184 @@ function RoomStatusDetail({ room, now }: { room: RoomItem; now: number }): React
   if (room.phase === 'waiting_slot') return <span className="row-detail">没有空闲的账号槽位</span>;
   if (room.phase === 'stopped') return <span className="row-detail row-detail--danger">没有可用的健康账号</span>;
   return null;
+}
+
+/**
+ * 状态列里的阶段二管线徽标，只有这个房间真的开了字幕识别或 AI 解析（或者出过错）才出现：
+ * [字幕 ASR] [转写中] 12 片 · 跳过静音 3   [AI 解析] [分析中] 2 份报告 · 12.3k Token
+ */
+function RoomPipelineBadges({ pipeline }: { pipeline: PipelineRoomStatus | null }): ReactNode {
+  if (!pipeline) return null;
+  const failed = pipeline.stage === 'error' || Boolean(pipeline.last_error);
+  if (!pipeline.audio_subtitle_active && !pipeline.ai_analysis_active && !failed) return null;
+
+  // `stage` 是整条管线所处的环节：抽音 / 转写归到字幕那一行，分析归到 AI 那一行。
+  const stage = pipelineStageMeta(pipeline.stage);
+  const asrStage = pipeline.stage !== 'analyzing' && pipeline.stage !== 'error' ? stage : null;
+  const aiStage = pipeline.stage === 'analyzing' ? stage : null;
+
+  return (
+    <div className="pipe-row">
+      {pipeline.audio_subtitle_active && (
+        <span className="pipe-row__group">
+          <Badge tone="violet" outline title="音频字幕识别已对这个房间生效">
+            字幕 ASR
+          </Badge>
+          {asrStage && (
+            <Badge tone={asrStage.tone} dot pulse={asrStage.active}>
+              {asrStage.label}
+            </Badge>
+          )}
+          <span className="pipe-row__stats" title={`已处理 ${formatNumber(pipeline.chunks_processed)} 个音频分片，其中 ${formatNumber(pipeline.chunks_skipped_silence)} 个因静音跳过`}>
+            {formatNumber(pipeline.chunks_processed)} 片 · 跳过静音 {formatNumber(pipeline.chunks_skipped_silence)}
+          </span>
+        </span>
+      )}
+      {pipeline.ai_analysis_active && (
+        <span className="pipe-row__group">
+          <Badge tone="violet" outline title="AI 解析已对这个房间生效">
+            AI 解析
+          </Badge>
+          {aiStage && (
+            <Badge tone={aiStage.tone} dot pulse={aiStage.active}>
+              {aiStage.label}
+            </Badge>
+          )}
+          <span className="pipe-row__stats" title={`已生成 ${formatNumber(pipeline.reports_produced)} 份解析报告，累计 ${formatNumber(pipeline.chat_tokens_used)} Token`}>
+            {formatNumber(pipeline.reports_produced)} 份报告 · {formatCompact(pipeline.chat_tokens_used)} Token
+          </span>
+        </span>
+      )}
+      {failed && (
+        <Badge tone="danger" dot title={pipeline.last_error ?? '管线最近一次出错，详情见日志'}>
+          管线出错
+        </Badge>
+      )}
+      {pipeline.last_error && (
+        <span className="row-detail row-detail--danger pipe-row__error" title={pipeline.last_error}>
+          <IconAlert size={12} />
+          {pipeline.last_error}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 展开后的管线设置行：两个三态开关 + 这个房间的实时运行统计。
+ */
+function RoomPipelinePanel({
+  id,
+  room,
+  now,
+  busy,
+  onOverride,
+}: {
+  id: string;
+  room: RoomItem;
+  now: number;
+  busy: boolean;
+  onOverride: (key: OverrideKey, value: RoomOverride) => void;
+}) {
+  const pipeline = room.pipeline ?? null;
+  const stage = pipeline ? pipelineStageMeta(pipeline.stage) : null;
+
+  return (
+    <div className="room-detail" id={id}>
+      <div className="room-detail__overrides">
+        <OverrideControl
+          idPrefix={`room-${room.room_id}-asr`}
+          label={OVERRIDE_META.audio_subtitle_enabled.label}
+          capability={OVERRIDE_META.audio_subtitle_enabled.capability}
+          value={room.audio_subtitle_enabled ?? null}
+          busy={busy}
+          onChange={(value) => onOverride('audio_subtitle_enabled', value)}
+        />
+        <OverrideControl
+          idPrefix={`room-${room.room_id}-ai`}
+          label={OVERRIDE_META.ai_analysis_enabled.label}
+          capability={OVERRIDE_META.ai_analysis_enabled.capability}
+          value={room.ai_analysis_enabled ?? null}
+          busy={busy}
+          onChange={(value) => onOverride('ai_analysis_enabled', value)}
+        />
+      </div>
+
+      {pipeline && stage ? (
+        <div className="room-detail__stats">
+          <div className="room-detail__stats-head">
+            <span className="room-detail__stats-title">运行统计</span>
+            <Badge tone={stage.tone} dot pulse={stage.active}>
+              {stage.label}
+            </Badge>
+          </div>
+          <Kv
+            className="pipe-kv"
+            items={[
+              { label: '已处理分片', value: formatNumber(pipeline.chunks_processed), mono: true },
+              { label: '跳过静音', value: formatNumber(pipeline.chunks_skipped_silence), mono: true },
+              { label: '转写用时', value: formatMinutes(pipeline.asr_minutes_used), mono: true },
+              { label: '产出字幕', value: formatNumber(pipeline.subtitles_produced), mono: true },
+              { label: '对话 Token', value: formatCompact(pipeline.chat_tokens_used), mono: true },
+              { label: '产出报告', value: formatNumber(pipeline.reports_produced), mono: true },
+              { label: '最近分片', value: formatRelative(pipeline.last_chunk_at_ms, now) },
+              { label: '最近解析', value: formatRelative(pipeline.last_analysis_at_ms, now) },
+              ...(pipeline.last_error ? [{ label: '最近错误', value: pipeline.last_error, danger: true, title: pipeline.last_error ?? undefined }] : []),
+            ]}
+          />
+        </div>
+      ) : (
+        <p className="room-detail__empty">还没有运行数据：开启字幕识别或 AI 解析（全局或本房间）并开播后，这里会显示分片、字幕与报告的实时统计。</p>
+      )}
+    </div>
+  );
+}
+
+/** 「跟随全局 / 强制开启 / 关闭」分段控件。 */
+function OverrideControl({
+  idPrefix,
+  label,
+  capability,
+  value,
+  busy,
+  onChange,
+}: {
+  idPrefix: string;
+  label: string;
+  /** 用在说明句里，形如「运行字幕识别」。 */
+  capability: string;
+  value: RoomOverride;
+  busy: boolean;
+  onChange: (next: RoomOverride) => void;
+}) {
+  const labelId = `${idPrefix}-label`;
+  return (
+    <div className="override">
+      <div className="override__head">
+        <span className="override__label" id={labelId}>
+          {label}
+        </span>
+        <Badge tone={value === null ? 'muted' : value ? 'ok' : 'warn'}>{roomOverrideLabel(value)}</Badge>
+      </div>
+      <div className="chips" role="radiogroup" aria-labelledby={labelId}>
+        {OVERRIDE_OPTIONS.map((option) => {
+          const active = option.value === value;
+          return (
+            <button
+              key={option.label}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={busy}
+              className={cn('chip', 'override__option', active && 'chip--active', active && option.value === true && 'override__option--on')}
+              onClick={() => onChange(option.value)}
+            >
+              {option.label}
+            </button>
+          );
+        })}
+      </div>
+      <p className="override__hint">{roomOverrideHint(value, capability)}</p>
+    </div>
+  );
 }

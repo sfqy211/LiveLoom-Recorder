@@ -5,14 +5,22 @@ import { Button } from '../components/Button';
 import { Card, CardHeader, InfoNotice, PageHeader } from '../components/Layout';
 import { Skeleton } from '../components/Feedback';
 import { Switch } from '../components/Switch';
-import { IconAlert, IconCheck, IconChevronDown, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconZap } from '../components/icons';
+import { IconAlert, IconCheck, IconChevronDown, IconInfo, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconZap } from '../components/icons';
 import { useToast } from '../components/Toast';
 import { useNow, useRefreshToken } from '../hooks/usePolling';
 import { api, errorMessage } from '../lib/api';
 import { cn } from '../lib/cn';
 import { formatLatency, formatNumber, formatRelative } from '../lib/format';
 import type { PageProps } from '../lib/page';
-import type { AiAnalysisSettings, AudioSubtitleSettings, SettingsResponse, SettingsUpdateRequest } from '../lib/types';
+import type {
+  AiAnalysisSettings,
+  AudioSubtitleSettings,
+  PipelineTestAsrRequest,
+  PipelineTestAiRequest,
+  PipelineTestResponse,
+  SettingsResponse,
+  SettingsUpdateRequest,
+} from '../lib/types';
 
 // 取值范围与后端校验保持一致（src/pipeline.rs 与 RuntimeSettings），界面上先拦一道，
 // 省得提交后才被后端打回。
@@ -305,6 +313,60 @@ function validate(form: FormState): Validated {
   return { errors, request };
 }
 
+// ---------------------------------------------------------------------------
+// 连接测试：直接拿表单里的现值去测，所以不必先保存
+// ---------------------------------------------------------------------------
+
+/** 只在填了内容时才带上；留空由节点沿用已保存的值。 */
+function filled(value: string): string | undefined {
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function buildAsrTestBody(form: FormState): PipelineTestAsrRequest {
+  return {
+    base_url: filled(form.asr.base_url),
+    api_key: filled(form.asr.api_key),
+    provider: form.asr.provider,
+    model: filled(form.asr.model),
+    ffmpeg_path: filled(form.asr.ffmpeg_path),
+  };
+}
+
+function buildAiTestBody(form: FormState): PipelineTestAiRequest {
+  return {
+    base_url: filled(form.ai.base_url),
+    api_key: filled(form.ai.api_key),
+    model: filled(form.ai.model),
+  };
+}
+
+/**
+ * 测试结果对应的参数快照。之后用户改了相关字段，旧结果就不再代表当前表单，
+ * 界面上标成「参数已修改」而不是继续显示一个过期的「连接成功」。
+ */
+function asrSignature(form: FormState): string {
+  const asr = form.asr;
+  return JSON.stringify([asr.provider, asr.base_url.trim(), asr.model.trim(), asr.ffmpeg_path.trim(), asr.api_key.trim() !== '', asr.clear_api_key]);
+}
+
+function aiSignature(form: FormState): string {
+  const ai = form.ai;
+  return JSON.stringify([ai.base_url.trim(), ai.model.trim(), ai.api_key.trim() !== '', ai.clear_api_key]);
+}
+
+type TestKind = 'asr' | 'ai';
+
+interface TestResultState {
+  /** 每次新结果 +1，用作 key 让结果条重新淡入。 */
+  seq: number;
+  ok: boolean;
+  text: string;
+  latencyMs: number | null;
+  /** 测试时的参数快照，用来判断结果是否已过期。 */
+  signature: string;
+}
+
 export default function Settings({ refreshToken, health }: PageProps) {
   const toast = useToast();
   const now = useNow(30_000);
@@ -317,6 +379,10 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [hubBusy, setHubBusy] = useState<'test' | 'sync' | null>(null);
   const [hubResult, setHubResult] = useState<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  // 管线连接测试：同一时刻只跑一个，ASR 与 AI 各留一条内联结果。
+  const [pipelineBusy, setPipelineBusy] = useState<TestKind | null>(null);
+  const [testResults, setTestResults] = useState<Record<TestKind, TestResultState | null>>({ asr: null, ai: null });
+  const testSeq = useRef(0);
   const languageListId = useId();
 
   const baseline = useRef<string | null>(null);
@@ -438,11 +504,68 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const hubConfigured = Boolean(saved && (saved.server_url || saved.socket_path));
   const bothTargets = Boolean(form?.server_url.trim() && form?.socket_path.trim());
 
+  function setTestResult(kind: TestKind, next: Omit<TestResultState, 'seq'> | null): void {
+    // 序号在 updater 外面算好，保持 updater 是纯函数。
+    const seq = next ? ++testSeq.current : 0;
+    setTestResults((prev) => ({ ...prev, [kind]: next ? { ...next, seq } : null }));
+  }
+
+  /**
+   * 测 ASR / AI 接口能不能连上。与「测试连接」（中心站）不同，这里用的是表单里的现值，
+   * 所以用户可以先填、先测、再保存；密钥框留空时由节点沿用已保存的密钥。
+   */
+  async function runPipelineTest(kind: TestKind): Promise<void> {
+    if (!form || pipelineBusy) return;
+    const name = kind === 'asr' ? 'ASR' : 'AI';
+    const config = kind === 'asr' ? form.asr : form.ai;
+    const signature = kind === 'asr' ? asrSignature(form) : aiSignature(form);
+
+    // 明显写错的地址不必等节点打回，校验口径与保存时一致。
+    const baseUrl = config.base_url.trim();
+    if (baseUrl && !isHttpUrl(baseUrl)) {
+      const text = 'Base URL 必须是 http:// 或 https:// 开头的完整地址';
+      setErrors((prev) => {
+        const next = { ...prev };
+        if (kind === 'asr') next.asr_base_url = text;
+        else next.ai_base_url = text;
+        return next;
+      });
+      document.getElementById(kind === 'asr' ? FIELD_ID.asr_base_url : FIELD_ID.ai_base_url)?.focus();
+      setTestResult(kind, { ok: false, text, latencyMs: null, signature });
+      toast.error(`${name} 连接失败：${text}`);
+      return;
+    }
+
+    setPipelineBusy(kind);
+    setTestResult(kind, null);
+    try {
+      const result: PipelineTestResponse = kind === 'asr' ? await api.pipeline.testAsr(buildAsrTestBody(form)) : await api.pipeline.testAi(buildAiTestBody(form));
+      setTestResult(kind, {
+        ok: result.ok,
+        text: result.message || (result.ok ? '连接成功' : '连接失败'),
+        latencyMs: typeof result.latency_ms === 'number' ? result.latency_ms : null,
+        signature,
+      });
+      if (result.ok) toast.success(`${name} 连接成功（${formatLatency(result.latency_ms)}）`);
+      else toast.error(`${name} 连接失败：${result.message || '请检查参数'}`);
+    } catch (error) {
+      // 网络不通、节点返回 4xx/5xx 都走这里；后端的错误信息已经是中文。
+      const text = errorMessage(error);
+      setTestResult(kind, { ok: false, text, latencyMs: null, signature });
+      toast.error(`${name} 连接失败：${text}`);
+    } finally {
+      setPipelineBusy(null);
+    }
+  }
+
+  const asrResult = testResults.asr;
+  const aiResult = testResults.ai;
+
   return (
     <>
       <PageHeader
         title="节点与管线设置"
-        description="中心站连接参数决定采集到的批次往哪里上传；扩展采集管线属于阶段二能力，现在可以先配置。"
+        description="中心站连接参数决定采集到的批次往哪里上传；音频字幕识别与 AI 解析在这里设全局开关和参数，单个房间可以在「采集房间」页单独覆盖。"
         actions={savedAt ? <span className="updated-at">最近保存于 {formatRelative(savedAt, now)}</span> : undefined}
       />
 
@@ -600,11 +723,13 @@ export default function Settings({ refreshToken, health }: PageProps) {
                   扩展采集管线
                 </span>
               }
-              description="音频抽取 → 字幕识别 → 字幕与弹幕联合解析。"
-              actions={<Badge tone="violet" outline>阶段二能力</Badge>}
+              description="直播音轨 → 静音跳过 + ASR 字幕 → 字幕与弹幕联合 AI 解析，产物随弹幕批次走同一条本地队列上传。"
+              actions={<Badge tone="violet" outline>阶段二 · 已上线</Badge>}
             />
             <InfoNotice tone="info">
-              <strong>弹幕与文本采集现在就能用。</strong>音频字幕识别（ASR）与「字幕 + 弹幕」AI 解析将在阶段二开放；下面的参数现在就可以配置并保存，届时无需再填。
+              <strong>音频字幕识别与 AI 解析已经可用。</strong>
+              开启后，房间在采集弹幕的同时只拉取音轨，按分片时长切片：静音分片直接跳过，其余送 ASR 转写成字幕；字幕与弹幕再一起交给 AI
+              生成解析报告。这里的开关是全局默认值，每个房间都可以在「采集房间」页选择跟随全局、强制开启或关闭。
             </InfoNotice>
 
             <div className="pipeline-grid">
@@ -613,9 +738,29 @@ export default function Settings({ refreshToken, health }: PageProps) {
                 icon={<IconMusic size={16} />}
                 title="音频抽取与字幕识别"
                 tag="ASR"
-                stageNote={form.asr.enabled ? '已开启：阶段二上线后自动生效' : '已关闭'}
+                stageNote={form.asr.enabled ? '全局已开启' : '全局已关闭'}
                 enabled={form.asr.enabled}
                 onToggle={(next) => updateAsr('enabled', next)}
+                toolbar={
+                  <div className="pipeline-test">
+                    <Button
+                      size="sm"
+                      icon={<IconZap size={14} />}
+                      loading={pipelineBusy === 'asr'}
+                      disabled={pipelineBusy !== null}
+                      onClick={() => void runPipelineTest('asr')}
+                      title="用当前填写的参数测试转写接口，不必先保存；API Key 留空时用已保存的密钥"
+                    >
+                      测试 ASR 连接
+                    </Button>
+                    <TestResult
+                      result={asrResult}
+                      stale={asrResult !== null && asrResult.signature !== asrSignature(form)}
+                      testing={pipelineBusy === 'asr'}
+                      idle="用当前填写的参数测试，不必先保存"
+                    />
+                  </div>
+                }
               >
                 <div className="field">
                   <label className="field__label" htmlFor="set-asr-provider">
@@ -766,9 +911,29 @@ export default function Settings({ refreshToken, health }: PageProps) {
                 icon={<IconSparkles size={16} />}
                 title="AI 自动解析"
                 tag="结合字幕与弹幕"
-                stageNote={form.ai.enabled ? '已开启：阶段二上线后自动生效' : '已关闭'}
+                stageNote={form.ai.enabled ? '全局已开启' : '全局已关闭'}
                 enabled={form.ai.enabled}
                 onToggle={(next) => updateAi('enabled', next)}
+                toolbar={
+                  <div className="pipeline-test">
+                    <Button
+                      size="sm"
+                      icon={<IconZap size={14} />}
+                      loading={pipelineBusy === 'ai'}
+                      disabled={pipelineBusy !== null}
+                      onClick={() => void runPipelineTest('ai')}
+                      title="用当前填写的参数测试对话补全接口，不必先保存；API Key 留空时用已保存的密钥"
+                    >
+                      测试 AI 连接
+                    </Button>
+                    <TestResult
+                      result={aiResult}
+                      stale={aiResult !== null && aiResult.signature !== aiSignature(form)}
+                      testing={pipelineBusy === 'ai'}
+                      idle="用当前填写的参数测试，不必先保存"
+                    />
+                  </div>
+                }
               >
                 <TextField
                   id={FIELD_ID.ai_base_url}
@@ -1028,14 +1193,14 @@ function FfmpegBadge({ available }: { available: boolean | null }) {
     <Badge
       tone={available ? 'ok' : available === false ? 'warn' : 'muted'}
       outline
-      title="按节点当前生效的 FFmpeg 路径探测；修改路径并保存后以新路径为准。不影响现阶段的弹幕与文本采集。"
+      title="按节点当前生效的 FFmpeg 路径探测；修改路径并保存后以新路径为准。音频字幕识别靠它从直播流里抽出音轨，弹幕与文本采集不受影响。"
     >
       {available ? '本机已检测到' : available === false ? '本机未检测到' : '检测中'}
     </Badge>
   );
 }
 
-/** 管线子模块：标题 + 总开关，下面是各自的参数。 */
+/** 管线子模块：标题 + 总开关，下面依次是工具条（测试连接）和各自的参数。 */
 function PipelineBlock({
   id,
   icon,
@@ -1044,6 +1209,7 @@ function PipelineBlock({
   stageNote,
   enabled,
   onToggle,
+  toolbar,
   children,
 }: {
   /** 用于 aria 关联的稳定标识。 */
@@ -1055,6 +1221,8 @@ function PipelineBlock({
   stageNote: string;
   enabled: boolean;
   onToggle: (next: boolean) => void;
+  /** 放在参数最上方的工具条，目前是「测试连接」。 */
+  toolbar?: ReactNode;
   children: ReactNode;
 }) {
   const titleId = `pipeline-${id}`;
@@ -1073,7 +1241,48 @@ function PipelineBlock({
         </div>
         <Switch checked={enabled} onChange={onToggle} label={`启用${title}`} />
       </header>
-      <div className="pipeline-block__body">{children}</div>
+      <div className="pipeline-block__body">
+        {toolbar}
+        {children}
+      </div>
     </section>
+  );
+}
+
+/**
+ * 「测试连接」的内联结果条：还没测时是一句灰字提示，测完变成带色调的结果，
+ * 参数改动之后标成已过期。`result.seq` 当 key，每来一条新结果都重新淡入。
+ */
+function TestResult({
+  result,
+  stale,
+  testing,
+  idle,
+}: {
+  result: TestResultState | null;
+  /** 测完之后用户又改了相关参数，这条结果已经过期。 */
+  stale: boolean;
+  testing: boolean;
+  /** 还没有结果时显示的提示。 */
+  idle: string;
+}) {
+  if (!result) {
+    return (
+      <span className="test-result test-result--idle" role="status">
+        {testing ? '正在连接…' : idle}
+      </span>
+    );
+  }
+  const tone = stale ? 'stale' : result.ok ? 'ok' : 'danger';
+  return (
+    <span key={result.seq} className={cn('test-result', `test-result--${tone}`)} role="status">
+      {stale ? <IconInfo size={14} /> : result.ok ? <IconCheck size={14} /> : <IconAlert size={14} />}
+      <span className="test-result__title">
+        {result.ok ? '连接成功' : '连接失败'}
+        {stale && <span className="test-result__stale">参数已修改，请重新测试</span>}
+      </span>
+      {result.latencyMs !== null && <span className="test-result__latency mono">{formatLatency(result.latencyMs)}</span>}
+      {result.text && <span className="test-result__message">{result.text}</span>}
+    </span>
   );
 }

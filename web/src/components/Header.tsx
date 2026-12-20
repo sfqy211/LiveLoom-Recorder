@@ -33,8 +33,8 @@ export default function Header({
     ffmpegAvailable === null
       ? '正在检测 FFmpeg'
       : ffmpegAvailable
-        ? '已检测到 FFmpeg：阶段二的音频抽取与字幕识别可以使用'
-        : '未检测到 FFmpeg：不影响当前的弹幕 / 文本采集，阶段二音频字幕识别需要它';
+        ? '已检测到 FFmpeg：音频字幕识别可以用它从直播流里抽取音轨'
+        : '未检测到 FFmpeg：弹幕与文本采集不受影响，但音频字幕识别需要它来抽取音轨';
 
   return (
     <header className="app-header">

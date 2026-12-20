@@ -64,11 +64,12 @@
   align-items: center;
 }
 
-/* 列宽：房间 [房间 | 状态 | 负责账号 | 启用 | 操作] */
+/* 列宽：房间 [房间 | 状态 | 负责账号 | 启用 | 操作]
+   操作列要放得下「立即解析」+ 管线设置 + 删除三个按钮，比账号行宽一些。 */
 .room-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.7fr) minmax(0, 1.6fr) 120px 60px 52px;
-  gap: 8px 20px;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1.7fr) 112px 56px 168px;
+  gap: 8px 16px;
   align-items: center;
 }
 
@@ -202,6 +203,35 @@
   color: var(--danger);
 }
 
+/* 阶段二管线：状态列里徽标下面的一行，只有这个房间开了字幕识别 / AI 解析才出现
+   [字幕 ASR] [转写中] 12 片 · 跳过静音 3   [AI 解析] [分析中] 2 份报告 · 12.3k Token */
+.pipe-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.pipe-row__group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pipe-row__stats {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* 管线的最近一次出错：单独占一行，免得把徽标挤散 */
+.pipe-row__error {
+  flex-basis: 100%;
+}
+
 /* 负载：数字 + 容量条 */
 .cell-load {
   min-width: 0;
@@ -269,6 +299,112 @@
 
 .cell-actions--end {
   justify-content: flex-end;
+}
+
+/* 展开着管线设置的行：左侧一条品牌色竖线，和已失效账号的红线呼应 */
+.data-row--expanded {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 展开后的管线设置行：横跨整行的浅底面板 */
+.room-detail {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.room-detail__overrides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 20px;
+}
+
+/* 三态分段控件：标题 + 当前值徽标 + 分段按钮 + 一句说明 */
+.override {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.override__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.override__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+/* 面板底色比页面深一档，分段控件的轨道要再深一档才看得出层次 */
+.room-detail .chips {
+  align-self: flex-start;
+  background: var(--surface-3);
+}
+
+.override__option {
+  height: 28px;
+  padding: 0 12px;
+}
+
+/* 选了「强制开启」时用成功色，一眼看出这个房间被单独打开了 */
+.override__option--on,
+.override__option--on:hover {
+  color: var(--ok);
+}
+
+.chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.override__hint {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.room-detail__stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.room-detail__stats-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.room-detail__stats-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+/* 运行统计铺成自适应的几列，比单列的键值表省高度 */
+.pipe-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 2px 16px;
+}
+
+.room-detail__empty {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-3);
 }
 
 /* 窄屏：表头隐藏，每行变成一张卡片，字段名由 data-label 提供 */
@@ -366,6 +502,14 @@
   .account-row .cell-actions[data-label]::before {
     margin-right: auto;
   }
+
+  /* 房间行的操作有三个按钮，横着排并允许换行，别竖着堆成一列 */
+  .room-row .cell-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+  }
 }
 
 /* 更窄：房间行的「负责账号 / 启用 / 操作」各占一格时放不下，改成两行 */
@@ -386,6 +530,21 @@
 
   .room-row .cell-actions[data-label]::before {
     margin-right: auto;
+  }
+}
+
+/* 手机上两个分段控件上下排，每个占满一行才点得准 */
+@media (max-width: 760px) {
+  .room-detail {
+    padding: 12px;
+  }
+
+  .room-detail__overrides {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pipe-kv {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -511,6 +670,66 @@
 .pill__count--active {
   background: var(--accent);
   color: var(--text-on-accent);
+}
+
+/* --------------------------------------------------------------------------
+   概览页：阶段二管线汇总
+   -------------------------------------------------------------------------- */
+.pipeline-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pipeline-summary .card__header {
+  margin-bottom: 0;
+}
+
+.pipeline-summary__rooms {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+
+/* 一个房间一行：[房间号] [字幕 ASR] [转写中] 12 片 · 静音 3 · 最近分片 刚刚 */
+.pipeline-room {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.pipeline-room:first-child {
+  padding-top: 12px;
+}
+
+.pipeline-room:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.pipeline-room__stats {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.pipeline-room__error {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.pipeline-room__error > svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 /* --------------------------------------------------------------------------
@@ -707,6 +926,89 @@
   flex-direction: column;
   gap: 14px;
   padding: 16px;
+}
+
+/* 管线子模块顶部的「测试连接」条：按钮 + 内联结果，放在所有参数的最上面 */
+.pipeline-test {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.pipeline-test > .btn {
+  flex: none;
+}
+
+/* 连接测试的内联结果：还没测时是一句灰字提示，测完变成带色调的结果条 */
+.test-result {
+  display: flex;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: var(--r-md);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-2);
+  animation: ll-fade-in 0.15s ease-out;
+}
+
+.test-result > svg {
+  flex: none;
+  color: var(--tone, var(--text-3));
+}
+
+.test-result__title {
+  font-weight: 600;
+  color: var(--tone, var(--text));
+}
+
+/* 测完之后用户又改了参数：旧结果不再作数，标出来 */
+.test-result__stale {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.test-result__latency {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 节点的说明固定另起一行：不跟在「连接成功 / 延迟」后面连成一句 */
+.test-result__message {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.test-result--ok {
+  --tone: var(--ok);
+  background: var(--ok-soft);
+}
+
+.test-result--danger {
+  --tone: var(--danger);
+  background: var(--danger-soft);
+}
+
+.test-result--stale {
+  --tone: var(--text-3);
+  background: var(--surface-3);
+}
+
+.test-result--idle {
+  padding: 5px 2px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 
 @media (max-width: 1000px) {

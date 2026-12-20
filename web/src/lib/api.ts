@@ -3,12 +3,16 @@
 import type {
   AccountItem,
   AccountsResponse,
+  AnalyzeNowResponse,
   AuthStatusResponse,
   FlushResponse,
   HealthResponse,
   HubSyncResponse,
   HubTestResponse,
   LogsResponse,
+  PipelineTestAiRequest,
+  PipelineTestAsrRequest,
+  PipelineTestResponse,
   QrPollResponse,
   QrStartResponse,
   RoomItem,
@@ -117,6 +121,13 @@ export const api = {
     sync: () => request<HubSyncResponse>('/hub/sync', { method: 'POST' }),
   },
 
+  pipeline: {
+    /** 用设置页里的表单值测 ASR 接口；不传 body 时测已保存的配置。 */
+    testAsr: (body?: PipelineTestAsrRequest) => request<PipelineTestResponse>('/pipeline/test-asr', post(body)),
+    /** 用设置页里的表单值测 AI 对话接口；不传 body 时测已保存的配置。 */
+    testAi: (body?: PipelineTestAiRequest) => request<PipelineTestResponse>('/pipeline/test-ai', post(body)),
+  },
+
   accounts: {
     list: () => request<AccountsResponse>('/accounts'),
     qrStart: () => request<QrStartResponse>('/accounts/qr/start', { method: 'POST' }),
@@ -131,6 +142,7 @@ export const api = {
     add: (room: string, remark?: string | null) => request<{ room: RoomItem }>('/rooms', post({ room, remark: remark ?? null })),
     update: (roomId: number, patch: RoomPatch) =>
       request<{ room: RoomItem }>(`/rooms/${roomId}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+    analyzeNow: (roomId: number) => request<AnalyzeNowResponse>(`/rooms/${roomId}/analyze-now`, { method: 'POST' }),
     remove: (roomId: number) => request<{ ok: true }>(`/rooms/${roomId}`, { method: 'DELETE' }),
   },
 

@@ -4,18 +4,33 @@ import { Badge } from '../components/Badge';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/Feedback';
 import { CapacityBar, Kv } from '../components/Data';
-import { KpiCard, KpiSkeleton, PageHeader, StaleNotice } from '../components/Layout';
-import { IconActivity, IconCheck, IconChevronRight, IconLink, IconRadio, IconRefresh, IconServer, IconUpload, IconUsers, IconZap } from '../components/icons';
+import { Card, CardHeader, KpiCard, KpiSkeleton, PageHeader, StatStrip, StaleNotice } from '../components/Layout';
+import {
+  IconActivity,
+  IconAlert,
+  IconCheck,
+  IconChevronRight,
+  IconLink,
+  IconRadio,
+  IconRefresh,
+  IconServer,
+  IconSliders,
+  IconUpload,
+  IconUsers,
+  IconZap,
+} from '../components/icons';
 import { useToast } from '../components/Toast';
 import { useNow, usePolling, useRefreshToken } from '../hooks/usePolling';
 import { api, errorMessage } from '../lib/api';
 import { cn } from '../lib/cn';
-import { formatDateTime, formatNumber, formatRelative, formatUptime } from '../lib/format';
+import { formatCompact, formatDateTime, formatMinutes, formatNumber, formatRelative, formatUptime } from '../lib/format';
+import { pipelineStageMeta } from '../lib/labels';
 import type { PageProps } from '../lib/page';
 import { navigate } from '../lib/router';
-import type { HubStatus, StatusResponse } from '../lib/types';
+import type { HubStatus, PipelineRoomStatus, StatusResponse } from '../lib/types';
 
 const STATUS_POLL_MS = 3000;
+const EMPTY_PIPELINE: readonly PipelineRoomStatus[] = [];
 
 type Busy = 'test' | 'sync' | 'flush' | null;
 
@@ -116,6 +131,7 @@ export default function Overview({ refreshToken }: PageProps) {
             <RoomsCard status={status} />
             <QueueCard status={status} now={now} busy={busy} onFlush={() => void flush()} />
           </section>
+          <PipelineSummary status={status} now={now} />
         </>
       )}
     </>
@@ -372,9 +388,38 @@ function RoomsCard({ status }: { status: StatusResponse }) {
   );
 }
 
+/** 阶段二的产物走同一条队列：字幕批次与 AI 报告各自的发送 / 待发 / 被拒计数。 */
+interface QueueFlow {
+  sent: number;
+  pending: number;
+  rejected: number;
+}
+
+function queueFlow(queue: { sent?: number; pending?: number; rejected?: number }): QueueFlow {
+  return { sent: queue.sent ?? 0, pending: queue.pending ?? 0, rejected: queue.rejected ?? 0 };
+}
+
+const flowTotal = (flow: QueueFlow): number => flow.sent + flow.pending + flow.rejected;
+
+function flowTitle(name: string, flow: QueueFlow): string {
+  const parts = [`已发送 ${formatNumber(flow.sent)}`, `待发 ${formatNumber(flow.pending)}`];
+  if (flow.rejected > 0) parts.push(`被拒 ${formatNumber(flow.rejected)}`);
+  return `${name}：${parts.join(' · ')}`;
+}
+
 function QueueCard({ status, now, busy, onFlush }: { status: StatusResponse; now: number; busy: Busy; onFlush: () => void }) {
   const queue = status.queue;
-  const hasIssue = queue.rejected_batches > 0 || queue.dropped_events > 0 || !!queue.upload_error;
+  const subtitle = queueFlow({
+    sent: queue.sent_subtitle_batches,
+    pending: queue.pending_subtitle_batches,
+    rejected: queue.rejected_subtitle_batches,
+  });
+  const reports = queueFlow({
+    sent: queue.sent_ai_reports,
+    pending: queue.pending_ai_reports,
+    rejected: queue.rejected_ai_reports,
+  });
+  const hasIssue = queue.rejected_batches > 0 || queue.dropped_events > 0 || !!queue.upload_error || subtitle.rejected > 0 || reports.rejected > 0;
   const buffered = queue.queued_observations + queue.unresolved_observations;
 
   return (
@@ -382,9 +427,11 @@ function QueueCard({ status, now, busy, onFlush }: { status: StatusResponse; now
       tone="warn"
       icon={<IconUpload size={18} />}
       title="上传队列"
-      badge={<Badge tone={hasIssue ? 'danger' : queue.pending_batches > 0 ? 'warn' : 'ok'} dot>
-        {hasIssue ? '有异常' : queue.pending_batches > 0 ? '待上传' : '正常'}
-      </Badge>}
+      badge={
+        <Badge tone={hasIssue ? 'danger' : queue.pending_batches > 0 ? 'warn' : 'ok'} dot>
+          {hasIssue ? '有异常' : queue.pending_batches > 0 ? '待上传' : '正常'}
+        </Badge>
+      }
       value={
         <>
           {formatNumber(queue.sent_batches)}
@@ -396,9 +443,16 @@ function QueueCard({ status, now, busy, onFlush }: { status: StatusResponse; now
         <Kv
           items={[
             { label: '待发批次', value: formatNumber(queue.pending_batches) },
-            { label: '缓冲事件', value: formatNumber(buffered), title: `已入队 ${queue.queued_observations} · 待归集 ${queue.unresolved_observations}` },
+            { label: '缓冲事件', value: formatNumber(buffered), title: `已入队 ${formatNumber(queue.queued_observations)} · 待归集 ${formatNumber(queue.unresolved_observations)}` },
             { label: '被拒批次', value: formatNumber(queue.rejected_batches), danger: queue.rejected_batches > 0 },
             { label: '丢弃事件', value: formatNumber(queue.dropped_events), danger: queue.dropped_events > 0 },
+            // 阶段二的产物有过记录才列出，没开过管线的节点不多占两行。
+            ...(flowTotal(subtitle) > 0
+              ? [{ label: '字幕批次', value: `${formatNumber(subtitle.sent)} 已发送 · ${formatNumber(subtitle.pending)} 待发`, title: flowTitle('字幕批次', subtitle), danger: subtitle.rejected > 0 }]
+              : []),
+            ...(flowTotal(reports) > 0
+              ? [{ label: 'AI 报告', value: `${formatNumber(reports.sent)} 已发送 · ${formatNumber(reports.pending)} 待发`, title: flowTitle('AI 报告', reports), danger: reports.rejected > 0 }]
+              : []),
             { label: '上次上传', value: formatRelative(queue.last_upload_ms, now) },
             ...(queue.upload_error ? [{ label: '上传错误', value: queue.upload_error, danger: true, title: queue.upload_error ?? undefined }] : []),
           ]}
@@ -415,5 +469,114 @@ function QueueCard({ status, now, busy, onFlush }: { status: StatusResponse; now
         </>
       }
     />
+  );
+}
+
+/**
+ * 阶段二管线汇总：有房间开着字幕识别或 AI 解析（或者出过错）时才出现。
+ * 概览页只拉 /status，拿不到主播名，所以房间一律按房间号列出，点一下跳到房间页。
+ */
+function PipelineSummary({ status, now }: { status: StatusResponse; now: number }) {
+  const rooms = status.pipeline_rooms ?? EMPTY_PIPELINE;
+  const relevant = rooms.filter((room) => room.audio_subtitle_active || room.ai_analysis_active || room.stage === 'error' || Boolean(room.last_error));
+  if (relevant.length === 0) return null;
+
+  const asrRooms = relevant.filter((room) => room.audio_subtitle_active).length;
+  const aiRooms = relevant.filter((room) => room.ai_analysis_active).length;
+  const failed = relevant.filter((room) => room.stage === 'error' || Boolean(room.last_error)).length;
+  const working = relevant.some((room) => pipelineStageMeta(room.stage).active);
+  // 各项计数按所有房间累加；后端偶尔漏字段时按 0 计。
+  const total = (pick: (room: PipelineRoomStatus) => number): number => rooms.reduce((sum, room) => sum + (pick(room) || 0), 0);
+
+  return (
+    <Card className="pipeline-summary">
+      <CardHeader
+        title={
+          <span className="section-title">
+            <span className="section-title__icon" aria-hidden="true">
+              <IconSliders size={16} />
+            </span>
+            扩展采集管线
+          </span>
+        }
+        description="音频字幕识别与「字幕 + 弹幕」AI 解析的实时情况；逐个房间的开关与「立即解析」在「采集房间」里。"
+        actions={
+          <>
+            {failed > 0 ? (
+              <Badge tone="danger" dot>
+                {failed} 个房间出错
+              </Badge>
+            ) : (
+              <Badge tone={working ? 'ok' : 'muted'} dot pulse={working}>
+                {working ? '运行中' : '已启用 · 等待开播'}
+              </Badge>
+            )}
+            {asrRooms > 0 && (
+              <Badge tone="violet" outline>
+                {asrRooms} 个房间字幕识别
+              </Badge>
+            )}
+            {aiRooms > 0 && (
+              <Badge tone="violet" outline>
+                {aiRooms} 个房间 AI 解析
+              </Badge>
+            )}
+            <button type="button" className="link-btn" onClick={() => navigate('rooms')}>
+              管理房间
+              <IconChevronRight size={14} />
+            </button>
+          </>
+        }
+      />
+      <StatStrip
+        items={[
+          { label: '已处理分片', value: formatNumber(total((room) => room.chunks_processed)) },
+          { label: '跳过静音', value: formatNumber(total((room) => room.chunks_skipped_silence)) },
+          { label: '转写用时', value: formatMinutes(total((room) => room.asr_minutes_used)) },
+          { label: '产出字幕', value: formatNumber(total((room) => room.subtitles_produced)) },
+          { label: 'AI 报告', value: formatNumber(total((room) => room.reports_produced)) },
+          { label: '对话 Token', value: formatCompact(total((room) => room.chat_tokens_used)) },
+        ]}
+      />
+      <ul className="pipeline-summary__rooms">
+        {relevant.map((room) => {
+          const stage = pipelineStageMeta(room.stage);
+          const roomId = String(room.room_id);
+          return (
+            <li key={roomId} className="pipeline-room">
+              <button type="button" className="room-chip mono" title="在「采集房间」中查看" onClick={() => navigate('rooms', { room: roomId })}>
+                房间 {roomId}
+              </button>
+              {room.audio_subtitle_active && (
+                <Badge tone="violet" outline>
+                  字幕 ASR
+                </Badge>
+              )}
+              {room.ai_analysis_active && (
+                <Badge tone="violet" outline>
+                  AI 解析
+                </Badge>
+              )}
+              <Badge tone={stage.tone} dot pulse={stage.active}>
+                {stage.label}
+              </Badge>
+              <span className="pipeline-room__stats">
+                {[
+                  ...(room.audio_subtitle_active ? [`${formatNumber(room.chunks_processed)} 片 · 静音 ${formatNumber(room.chunks_skipped_silence)}`] : []),
+                  ...(room.ai_analysis_active ? [`${formatNumber(room.reports_produced)} 份报告 · ${formatCompact(room.chat_tokens_used)} Token`] : []),
+                  `最近分片 ${formatRelative(room.last_chunk_at_ms, now, '暂无')}`,
+                ].join(' · ')}
+              </span>
+              {room.last_error && (
+                <span className="pipeline-room__error" title={room.last_error}>
+                  <IconAlert size={12} />
+                  {room.last_error}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
   );
 }

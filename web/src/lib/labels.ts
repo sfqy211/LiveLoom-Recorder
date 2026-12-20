@@ -105,3 +105,50 @@ export function parseRoomInput(raw: string): string | null {
 export function roomDisplayName(room: { room_id: number; remark: string | null; streamer_name: string | null }): string {
   return room.remark?.trim() || room.streamer_name?.trim() || `房间 ${room.room_id}`;
 }
+
+// ---------------------------------------------------------------------------
+// 阶段二管线
+// ---------------------------------------------------------------------------
+
+/** 房间管线当前所处的环节。后端新增环节时原样显示。 */
+export const PIPELINE_STAGE: Readonly<Record<string, LabelMeta>> = {
+  idle: { label: '空闲', tone: 'muted' },
+  capturing_audio: { label: '抽音中', tone: 'info' },
+  transcribing: { label: '转写中', tone: 'info' },
+  analyzing: { label: '分析中', tone: 'violet' },
+  error: { label: '出错', tone: 'danger' },
+};
+
+/** 正在干活、状态点该呼吸闪烁的环节。 */
+const ACTIVE_STAGES: ReadonlySet<string> = new Set(['capturing_audio', 'transcribing', 'analyzing']);
+
+export interface PipelineStageMeta extends LabelMeta {
+  active: boolean;
+}
+
+export function pipelineStageMeta(stage: string): PipelineStageMeta {
+  const meta = PIPELINE_STAGE[stage] ?? { label: stage || '未知', tone: 'muted' as Tone };
+  return { ...meta, active: ACTIVE_STAGES.has(stage) };
+}
+
+/**
+ * 房间对某项管线能力（字幕识别 / AI 解析）的单独设置：三态。
+ * 与 `RoomItem.audio_subtitle_enabled` / `ai_analysis_enabled` 同形。
+ */
+export type RoomOverride = boolean | null;
+
+export const OVERRIDE_OPTIONS: ReadonlyArray<{ value: RoomOverride; label: string }> = [
+  { value: null, label: '跟随全局' },
+  { value: true, label: '强制开启' },
+  { value: false, label: '关闭' },
+];
+
+export function roomOverrideLabel(value: RoomOverride): string {
+  return OVERRIDE_OPTIONS.find((option) => option.value === value)?.label ?? '跟随全局';
+}
+
+/** 三态各自的含义，显示在分段控件旁边。`capability` 形如「运行字幕识别」。 */
+export function roomOverrideHint(value: RoomOverride, capability: string): string {
+  if (value === null) return `跟随「节点与管线设置」里的全局开关；全局关闭时这个房间也不${capability}。`;
+  return `不论全局开关如何，这个房间${value ? '都' : '都不'}${capability}。`;
+}

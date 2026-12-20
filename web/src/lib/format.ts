@@ -66,6 +66,34 @@ export function formatNumber(value: number | null | undefined): string {
   return typeof value === 'number' && Number.isFinite(value) ? numberFormat.format(value) : '0';
 }
 
+const COMPACT_UNITS = ['k', 'M', 'G', 'T'] as const;
+
+/** 大数的紧凑展示：「9,876」「12.3k」「1.25M」。用于 Token 用量这种跨度很大的计数。 */
+export function formatCompact(value: number | null | undefined): string {
+  const number = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  if (number < 10_000) return formatNumber(number);
+  let scaled = number;
+  let unit = -1;
+  while (scaled >= 1000 && unit < COMPACT_UNITS.length - 1) {
+    scaled /= 1000;
+    unit += 1;
+  }
+  const digits = scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2;
+  return `${scaled.toFixed(digits)}${COMPACT_UNITS[unit]}`;
+}
+
+/** 时长（分钟）的友好展示：「4.2 分钟」「38 分钟」「1.5 小时」。 */
+export function formatMinutes(minutes: number | null | undefined): string {
+  const value = typeof minutes === 'number' && Number.isFinite(minutes) ? minutes : 0;
+  if (value <= 0) return '0 分钟';
+  if (value < 60) {
+    const rounded = Math.round(value * 10) / 10;
+    return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} 分钟`;
+  }
+  const hours = Math.round((value / 60) * 10) / 10;
+  return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} 小时`;
+}
+
 /** 毫秒延迟的友好展示：「38 ms」「1.2 s」。 */
 export function formatLatency(ms: number | null | undefined): string {
   const value = absolute(ms);

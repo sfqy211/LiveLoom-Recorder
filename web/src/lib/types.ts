@@ -34,6 +34,13 @@ export interface QueueStatus {
   dropped_events: number;
   last_upload_ms: number | null;
   upload_error: string | null;
+  // 阶段二新增：字幕批次与 AI 报告走同一条本地队列。旧版节点不下发这些字段，一律可选。
+  pending_subtitle_batches?: number;
+  rejected_subtitle_batches?: number;
+  sent_subtitle_batches?: number;
+  pending_ai_reports?: number;
+  rejected_ai_reports?: number;
+  sent_ai_reports?: number;
 }
 
 export interface AccountsSummary {
@@ -55,6 +62,28 @@ export interface RoomsSummary {
   paused: number;
 }
 
+/**
+ * 单个房间的管线运行态。`stage` 是整条管线当前所处的环节；
+ * 各项计数是进程内的累计值，节点重启后归零。
+ */
+export interface PipelineRoomStatus {
+  room_id: string;
+  /** 这个房间的音频字幕识别当前是否生效（已折算全局开关与房间覆盖）。 */
+  audio_subtitle_active: boolean;
+  /** 这个房间的 AI 解析当前是否生效（已折算全局开关与房间覆盖）。 */
+  ai_analysis_active: boolean;
+  stage: 'idle' | 'capturing_audio' | 'transcribing' | 'analyzing' | 'error' | string;
+  chunks_processed: number;
+  chunks_skipped_silence: number;
+  asr_minutes_used: number;
+  subtitles_produced: number;
+  chat_tokens_used: number;
+  reports_produced: number;
+  last_chunk_at_ms: number | null;
+  last_analysis_at_ms: number | null;
+  last_error: string | null;
+}
+
 export interface StatusResponse {
   running: boolean;
   pid: number;
@@ -66,6 +95,8 @@ export interface StatusResponse {
   queue: QueueStatus;
   accounts_summary: AccountsSummary;
   rooms_summary: RoomsSummary;
+  /** 阶段二新增：各房间的管线运行态。旧版节点不下发。 */
+  pipeline_rooms?: PipelineRoomStatus[];
 }
 
 export type AsrProvider = 'openai_compatible' | 'local_whisper' | string;
@@ -200,9 +231,12 @@ export interface RoomItem {
   last_heartbeat_ms: number | null;
   last_error: string | null;
   next_retry_at_ms: number | null;
+  /** 三态：null = 跟随全局开关；true / false = 这个房间单独指定。 */
   audio_subtitle_enabled: boolean | null;
   ai_analysis_enabled: boolean | null;
   created_at_ms: number;
+  /** 阶段二新增：这个房间的管线运行态；旧版节点或没有数据时为空。 */
+  pipeline?: PipelineRoomStatus | null;
 }
 
 export interface RoomsResponse {
@@ -212,8 +246,42 @@ export interface RoomsResponse {
 export interface RoomPatch {
   enabled?: boolean;
   remark?: string | null;
+  /** 省略 = 不动；null = 恢复为跟随全局；true / false = 房间单独指定。 */
   audio_subtitle_enabled?: boolean | null;
   ai_analysis_enabled?: boolean | null;
+}
+
+/** `POST /api/v1/rooms/{room_id}/analyze-now`：立即对这个房间当前场次的字幕与弹幕做一次 AI 解析。 */
+export interface AnalyzeNowResponse {
+  ok: boolean;
+  message: string;
+  report_summary?: string | null;
+}
+
+/** `POST /api/v1/pipeline/test-asr` / `test-ai` 的统一响应。 */
+export interface PipelineTestResponse {
+  ok: boolean;
+  message: string;
+  latency_ms: number;
+}
+
+/**
+ * 连接测试的请求体：全部可省略，省略的字段用节点已保存的值。
+ * 传入的是设置页里「还没保存」的表单值，所以可以先测再存。
+ */
+export interface PipelineTestAsrRequest {
+  base_url?: string;
+  /** 只在用户这次输入了密钥时才带；留空代表沿用已保存的密钥。 */
+  api_key?: string;
+  model?: string;
+  provider?: string;
+  ffmpeg_path?: string;
+}
+
+export interface PipelineTestAiRequest {
+  base_url?: string;
+  api_key?: string;
+  model?: string;
 }
 
 export interface LogEntry {
