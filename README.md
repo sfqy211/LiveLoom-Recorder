@@ -68,7 +68,7 @@ cargo run --release -- --state ./data serve --open
 - **运行概览**：节点在线状态、中心站连通性测试、默认房间同步、上传队列监控与一键 `flush`；
 - **B 站账号池**：网页扫码登录、手动导入 Cookie、单账号连接数上限调度、`-352` 临时风控冷却自动恢复、`-101` 失效自动迁移房间；
 - **采集房间**：支持输入房间号或 `live.bilibili.com` / `b23.tv` 链接添加、区分「中心站默认 / 本地添加 / 配置文件」来源、随时暂停或移除；
-- **节点与扩展管线设置**：配置中心站地址与令牌、预留阶段二「音频字幕识别（ASR）」与「结合字幕与弹幕的 AI 自动解析」参数及用量护栏；
+- **节点与扩展管线设置**：配置中心站地址与令牌，以及「音频字幕识别（ASR）」与「结合字幕与弹幕的 AI 自动解析」参数、一键测试连接与用量护栏；单个房间可在「采集房间」页三态覆盖（跟随全局 / 强制开启 / 关闭）并一键「立即解析」；
 - **实时日志**：按级别筛选与关键字检索，便于排查网络或风控状态。
 
 > 默认仅监听 `127.0.0.1:19610`。若在 Docker 或局域网监听 `0.0.0.0` 且对外暴露，强烈建议通过 `LIVELOOM_CONSOLE_PASSWORD` 或 `--console-password` 开启控制台访问密码保护。
@@ -102,10 +102,24 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 
 ---
 
+## 阶段二：字幕识别与 AI 自动解析
+
+在「节点与管线设置」中分别开启「音频抽取与字幕识别（ASR）」和「AI 自动解析」（支持全局开关与房间级三态覆盖），房间开播后节点会自动：
+
+1. **只拉音频流**：调用 B 站 `getRoomPlayInfo` 优先取纯音频流（`only_audio=true`），用 FFmpeg 抽取 `chunk_secs`（默认 60 秒）的 16 kHz 单声道 48 kbps MP3 分片，**不落盘视频**；临时音频转写完即删除。开启静音跳过时（`-35dB` 持续 2 秒以上）整块几乎无声的分片直接跳过，不浪费转写额度。
+2. **ASR 字幕识别**：把音频分片送到 OpenAI 兼容 `/audio/transcriptions` 接口（需要分句时间戳时自动请求 `verbose_json`，服务不支持则退回整段 `text`），换算到场次时间轴后作为 `SubtitleBatch` 入本地 outbox（`kind=subtitle_batch`），上传到中心站 `POST /api/v1/subtitles`。
+3. **联合字幕与弹幕的 AI 解析**：每批新字幕产出后（或仅开启 AI 时每 60 秒），把新字幕与该时段弹幕（含 SC / 礼物 / 舰长等高价值事件）一起送给 OpenAI 兼容 `/chat/completions`，解析出总结、高光时刻（`highlights`）、话题与关键词，作为 `AiAnalysisReport` 入 outbox（`kind=ai_analysis`），上传到中心站 `POST /api/v1/analyses`；也可以在房间卡片上点「立即解析」手动触发。
+4. **预算与限流护栏**：单场转写分钟数上限（`max_asr_minutes_per_session`，默认 300）、单场对话 Token 上限（`max_chat_tokens_per_session`，默认 300000）在调用前预估拦截；429 / 5xx 按退避重试并遵守 `Retry-After`，密钥（`api_key`）仅保存在本地数据库，接口返回与日志均打码。
+
+> 中心站 `LiveLoom-Web` 需要提供 `POST /api/v1/subtitles` 与 `POST /api/v1/analyses` 两个接收端点；未提供时字幕批次与 AI 报告会保留在本地 outbox 等待重试，不影响弹幕上传。
+
+---
+
 ## 演进路线
 
-- **阶段一（当前）**：纯文本/事件采集 + 内置浏览器控制台 + Windows 原生安装包（无 WebView）+ 1Panel Docker 一键部署 + 中心站默认房间同步。
-- **阶段二（规划中）**：可选开启「只拉音频流（FFmpeg `-vn`）→ 静音跳过 + ASR 字幕识别 → 结合字幕与高能弹幕的 AI 自动解析」，复用同一本地持久队列与 `liveloom-contract` 协议上传至中心站。
+- **阶段一（已完成）**：纯文本/事件采集 + 内置浏览器控制台 + Windows 原生安装包（无 WebView）+ 1Panel Docker 一键部署 + 中心站默认房间同步。
+- **阶段二（已完成）**：可选开启「只拉音频流（FFmpeg `-vn`）→ 静音跳过 + ASR 字幕识别 → 结合字幕与弹幕的 AI 自动解析」，复用同一本地持久队列与独立更新通道上传至中心站。
+- **后续**：中心站 `LiveLoom-Web` 接收并展示字幕与 AI 解析报告。
 
 ---
 
