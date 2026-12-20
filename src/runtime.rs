@@ -1,0 +1,3456 @@
+//! 常驻录制运行时：Web 控制台背后那个「不重启就能改」的录制器。
+//!
+//! 与 `capture` 命令的区别在于一切都是动态的：
+//!
+//! - 账号可以随时扫码 / 粘贴 Cookie 加入、复检、删除；
+//! - 房间可以随时添加、启停、删除。没有可用账号时房间先进等待队列，
+//!   账号一上线就自动开录——所以先加房间、后登录账号也完全可以；
+//! - 中心站地址、节点令牌、容量、流水线配置改了立即生效：上传器与同步循环
+//!   通过 `watch` 通道重载配置，不需要重启。
+//!
+//! # 并发模型
+//!
+//! 调度状态（会话、任务、调度器）放在一把同步互斥锁里。所有修改都是短小的
+//! 同步操作，**从不跨 `.await` 持锁**；需要联网的步骤（校验 Cookie、探测房间）
+//! 一律在锁外完成，再回锁提交结果。这样任何一个慢请求都不会挡住别的房间。
+//!
+//! # 不变量
+//!
+//! - `tasks` 里有条目 ⇔ 这个房间有一个在跑（或刚起）的任务；
+//! - `plan` 里的每个账号都对应 `sessions` 里的一个已校验会话；
+//! - 「等待槽位」= 数据库里启用、但 `tasks` 里没有的房间。它不是一张单独的表，
+//!   每次对账时从这两处推出来，所以永远不会和真实状态对不上。
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::Engine as _;
+use danmaku_kit::bili::credential::BiliCredential;
+use danmaku_kit::bili::login::QrPollResult;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::MissedTickBehavior,
+};
+use tracing::{info, warn};
+
+use crate::{
+    bilibili::{self, AccountFailure, Session},
+    capture::{self, Capture, Phase},
+    hub::{HubClient, HubDefaultRoom, HubEndpoint, RoomsResponse},
+    pipeline::{detect_ffmpeg, Secret},
+    scheduler::{self, Health, Scheduler},
+    store::{
+        account_source, ensure_private_dir, now_ms, room_source, write_private_file, AccountStatus,
+        ManagedAccount, ManagedRoom, RuntimeSettings, SharedStore, Store,
+    },
+    uploader::Uploader,
+};
+
+/// 上传循环的间隔。与 `capture` 命令一致。
+const UPLOAD_INTERVAL: Duration = Duration::from_secs(15);
+/// 对账间隔：恢复冷却到期的账号、重排等待中的房间、重试没校验通过的账号。
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+/// 登录二维码的有效期。B 站的二维码一般 180 秒过期。
+const QR_TTL: Duration = Duration::from_secs(180);
+/// 二维码轮询间隔。B 站建议 2 秒一次。
+const QR_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// 扫码会话结束后还保留多久，让前端来得及读到最终状态。
+const QR_RETENTION: Duration = Duration::from_secs(600);
+/// 控制台里登录二维码每个模块的边长（像素）。
+const QR_MODULE_PX: u32 = 6;
+/// 默认房间同步间隔的合法区间（秒）。下限防止把中心站打爆。
+const SYNC_INTERVAL_RANGE: (u64, u64) = (5, 86_400);
+/// 因网络原因没校验通过的账号，隔多久自动重试。
+const UNVERIFIED_RETRY: Duration = Duration::from_secs(60);
+/// 房间元信息补全失败后，隔多久再试。
+const ENRICH_RETRY: Duration = Duration::from_secs(600);
+/// 探测房间信息最多等多久：这是用户在页面上点「添加」时同步等待的。
+const ROOM_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// 任务跑够了这么久再异常退出，不算「一启动就失败」，退避计数归零。
+const STABLE_RUN: Duration = Duration::from_secs(60);
+/// 上传连续失败时，除了第一次和原因变化，每隔这么多次再记一条日志。
+///
+/// 不然中心站一断就是每 15 秒一条，两分钟就把控制台的 500 条日志刷满了。
+const UPLOAD_LOG_EVERY: u32 = 20;
+
+/// 运行时补充的房间阶段（采集任务自己写入的阶段之外）。
+pub mod phase {
+    /// 启用了，但没有可用账号或槽位。
+    pub const WAITING_SLOT: &str = "waiting_slot";
+    /// 任务刚起，还没上报任何状态。
+    pub const PENDING: &str = "pending";
+    /// 被用户停用。
+    pub const PAUSED: &str = "paused";
+}
+
+/// 运行时操作的失败原因。
+///
+/// `Invalid` / `NotFound` / `Conflict` 是用户看得懂、能修正的，Web 层分别映射成
+/// 400 / 404 / 409；`Internal` 是内部错误，只记日志，不把细节暴露给浏览器。
+#[derive(Debug)]
+pub enum RuntimeError {
+    Invalid(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for RuntimeError {
+    fn from(error: anyhow::Error) -> Self {
+        RuntimeError::Internal(error)
+    }
+}
+
+impl std::fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuntimeError::Invalid(message)
+            | RuntimeError::NotFound(message)
+            | RuntimeError::Conflict(message) => f.write_str(message),
+            RuntimeError::Internal(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+/// 重连退避：指数增长，上限 60 秒，带 ±20% 抖动。
+///
+/// 抖动是必需的：多房间录同一台机器、走同一个出口 IP，断网恢复时如果所有
+/// 房间都在第 5 秒同时重连，会瞬间打出一批并发请求，容易触发 IP 级风控。
+/// 抖动让重连时间自然错开。
+pub fn reconnect_delay(consecutive_failures: u32) -> Duration {
+    let base = 5u64 * 2_u64.pow(consecutive_failures.min(4));
+    let base_ms = (base.min(60) * 1000) as f64;
+    // 用房间号与失败次数做确定性抖动，避免引入 rand 依赖，同时保证可测。
+    let jitter = 0.8 + 0.4 * ((consecutive_failures as f64 * 0.618_033_988_75).fract());
+    Duration::from_millis((base_ms * jitter) as u64)
+}
+
+/// 一个房间的录制任务退出时带回的结果。
+#[derive(Debug)]
+pub enum RoomExit {
+    /// 账号出问题，需要把这个房间迁给别的账号。
+    AccountFailure(AccountFailure),
+}
+
+/// 一个房间的录制任务：连上、录、断了重连，直到任务被取消。
+///
+/// 每个房间独立 task、独立 SQLite 连接。这样某个房间的 B 站连接出问题
+/// （断流、被风控、房间不存在）只影响它自己，其它房间照常录。
+pub async fn room_loop(state: PathBuf, login: Session, room: u64) -> Result<RoomExit> {
+    // 每个 task 用自己的连接：rusqlite 的 Connection 不是 Sync，
+    // 共享一个会给所有房间加锁，多房间就退化成串行了。
+    let mut store = Store::open(&state)?;
+    let mut capture = Capture::new(store);
+    capture.monitor(room)?;
+    let mut consecutive_failures = 0_u32;
+    loop {
+        capture.phase(Phase::Connecting)?;
+        let heartbeats = capture.heartbeat_count;
+        let result = bilibili::session(&login, &mut capture, room).await;
+        if result.is_ok() || capture.heartbeat_count != heartbeats {
+            consecutive_failures = 0;
+        }
+        capture.disconnected();
+        let delay = reconnect_delay(consecutive_failures);
+        if let Err(error) = result {
+            // 账号问题不能靠退避重试解决：必须交给调度器迁走。
+            if let Some(failure) = bilibili::account_failure(&error) {
+                let next_retry_at_ms = now_ms() + delay.as_millis() as i64;
+                capture.retrying(
+                    format!("账号问题（{failure:?}）：{error:#}"),
+                    next_retry_at_ms,
+                )?;
+                warn!("Room {room}: 账号问题 {failure:?}，交由调度器迁移");
+                return Ok(RoomExit::AccountFailure(failure));
+            }
+            let next_retry_at_ms = now_ms() + delay.as_millis() as i64;
+            capture.retrying(format!("{error:#}"), next_retry_at_ms)?;
+            warn!(
+                "Room {room}: {error:#}. Next retry in {}s.",
+                delay.as_secs()
+            );
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+        tokio::time::sleep(delay).await;
+        // 释放连接，下一轮重新打开
+        store = Store::open(&state)?;
+        capture = Capture::new(store);
+        capture.monitor(room)?;
+    }
+}
+
+/// 启动种子：来自命令行与环境变量，只填充「还没保存过」的那一部分。
+///
+/// 一旦控制台里保存过设置，这里的值就不再覆盖它——否则用户在页面上改的
+/// 配置会被启动参数悄悄冲掉。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeOptions {
+    /// `--server` / `LIVELOOM_SERVER_URL`
+    pub server_url: Option<String>,
+    /// `--socket` / `LIVELOOM_INGEST_SOCKET`
+    pub socket_path: Option<PathBuf>,
+    /// `LIVELOOM_NODE_TOKEN`
+    pub node_token: Option<String>,
+    /// `LIVELOOM_BILI_COOKIE`
+    pub bili_cookie: Option<String>,
+    /// `--bili-cookie-file`
+    pub bili_cookie_file: Option<PathBuf>,
+    /// `--config`
+    pub config: Option<PathBuf>,
+    /// `--room`，可重复。
+    pub rooms: Vec<u64>,
+    /// `--account-capacity`：这是显式覆盖，总是生效。
+    pub account_capacity: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// 对外视图：浏览器能看到的全部数据。密钥一律不出现。
+// ---------------------------------------------------------------------------
+
+/// 控制台「设置」页看到的那一份。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SettingsView {
+    pub server_url: Option<String>,
+    pub socket_path: Option<String>,
+    pub token_configured: bool,
+    pub token_masked: Option<String>,
+    pub account_capacity: usize,
+    pub hub_default_rooms_enabled: bool,
+    pub sync_interval_secs: u64,
+    pub pipeline: PipelineView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PipelineView {
+    pub audio_subtitle: AudioSubtitleView,
+    pub ai_analysis: AiAnalysisView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AudioSubtitleView {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key_configured: bool,
+    pub model: String,
+    pub language: String,
+    pub chunk_secs: u64,
+    pub skip_silence: bool,
+    pub max_asr_minutes_per_session: u64,
+    pub ffmpeg_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AiAnalysisView {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key_configured: bool,
+    pub model: String,
+    pub include_danmaku_context: bool,
+    pub max_chat_tokens_per_session: u64,
+}
+
+impl From<&RuntimeSettings> for SettingsView {
+    fn from(settings: &RuntimeSettings) -> Self {
+        let audio = &settings.pipeline.audio_subtitle;
+        let analysis = &settings.pipeline.ai_analysis;
+        Self {
+            server_url: settings.server_url.clone(),
+            socket_path: settings.socket_path.clone(),
+            token_configured: settings.node_token.is_set(),
+            token_masked: settings.node_token.masked(),
+            account_capacity: settings.account_capacity,
+            hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
+            sync_interval_secs: settings.sync_interval_secs,
+            pipeline: PipelineView {
+                audio_subtitle: AudioSubtitleView {
+                    enabled: audio.enabled,
+                    provider: audio.provider.clone(),
+                    base_url: audio.base_url.clone(),
+                    api_key_configured: audio.api_key.is_set(),
+                    model: audio.model.clone(),
+                    language: audio.language.clone(),
+                    chunk_secs: audio.chunk_secs,
+                    skip_silence: audio.skip_silence,
+                    max_asr_minutes_per_session: audio.max_asr_minutes_per_session,
+                    ffmpeg_path: audio.ffmpeg_path.clone(),
+                },
+                ai_analysis: AiAnalysisView {
+                    enabled: analysis.enabled,
+                    base_url: analysis.base_url.clone(),
+                    api_key_configured: analysis.api_key.is_set(),
+                    model: analysis.model.clone(),
+                    include_danmaku_context: analysis.include_danmaku_context,
+                    max_chat_tokens_per_session: analysis.max_chat_tokens_per_session,
+                },
+            },
+        }
+    }
+}
+
+/// `PUT /api/v1/settings` 的请求体：每个字段都可省略，省略的不动。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub server_url: Option<String>,
+    #[serde(default)]
+    pub socket_path: Option<String>,
+    /// 空串或省略表示保留现有令牌。
+    #[serde(default)]
+    pub node_token: Option<String>,
+    #[serde(default)]
+    pub clear_node_token: bool,
+    #[serde(default)]
+    pub account_capacity: Option<usize>,
+    #[serde(default)]
+    pub hub_default_rooms_enabled: Option<bool>,
+    #[serde(default)]
+    pub sync_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub pipeline: Option<PipelinePatch>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PipelinePatch {
+    #[serde(default)]
+    pub audio_subtitle: Option<AudioSubtitlePatch>,
+    #[serde(default)]
+    pub ai_analysis: Option<AiAnalysisPatch>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AudioSubtitlePatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 空串或省略表示保留现有密钥。
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub chunk_secs: Option<u64>,
+    #[serde(default)]
+    pub skip_silence: Option<bool>,
+    #[serde(default)]
+    pub max_asr_minutes_per_session: Option<u64>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AiAnalysisPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// 空串或省略表示保留现有密钥。
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub include_danmaku_context: Option<bool>,
+    #[serde(default)]
+    pub max_chat_tokens_per_session: Option<u64>,
+}
+
+/// 一个账号在控制台里的样子。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AccountView {
+    pub uid: u64,
+    pub username: String,
+    pub status: AccountStatus,
+    pub status_reason: Option<String>,
+    pub cooldown_until_ms: Option<i64>,
+    pub assigned_rooms: Vec<u64>,
+    pub cookie_file: String,
+    pub source: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AccountsView {
+    pub capacity: usize,
+    pub accounts: Vec<AccountView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AccountsSummary {
+    pub total: usize,
+    pub healthy: usize,
+    pub cooling: usize,
+    pub dead: usize,
+    pub capacity_total: usize,
+    pub capacity_used: usize,
+}
+
+/// 一个房间在控制台里的样子。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RoomView {
+    pub room_id: u64,
+    pub source: String,
+    pub enabled: bool,
+    pub remark: Option<String>,
+    pub streamer_uid: Option<String>,
+    pub streamer_name: Option<String>,
+    pub title: Option<String>,
+    pub avatar_url: Option<String>,
+    pub cover_url: Option<String>,
+    pub guild: Option<String>,
+    pub assigned_uid: Option<u64>,
+    pub phase: String,
+    pub last_heartbeat_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub next_retry_at_ms: Option<i64>,
+    pub audio_subtitle_enabled: Option<bool>,
+    pub ai_analysis_enabled: Option<bool>,
+    pub created_at_ms: i64,
+}
+
+/// `PATCH /api/v1/rooms/{id}` 的请求体：每个字段都可省略，省略的不动。
+///
+/// `audio_subtitle_enabled` / `ai_analysis_enabled` 是三态：省略 = 不动，
+/// `null` = 恢复为「跟随全局开关」，`true`/`false` = 房间单独指定。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RoomPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub remark: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub audio_subtitle_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub ai_analysis_enabled: Option<Option<bool>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RoomsSummary {
+    pub total: usize,
+    pub enabled: usize,
+    pub connected: usize,
+    pub waiting_for_live: usize,
+    pub retrying: usize,
+    pub waiting_slot: usize,
+    pub paused: usize,
+}
+
+/// `/api/v1/status` 里的中心站部分。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HubStatusView {
+    /// `server` / `socket` / `none`。
+    pub mode: &'static str,
+    pub server_url: Option<String>,
+    pub socket_path: Option<String>,
+    pub token_configured: bool,
+    pub token_masked: Option<String>,
+    /// `None` 表示还没探测过。
+    pub connected: Option<bool>,
+    pub last_check_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub default_rooms_sync_ms: Option<i64>,
+    pub default_rooms_count: usize,
+}
+
+/// 控制台首页的状态总览。
+#[derive(Clone, Debug, Serialize)]
+pub struct StatusView {
+    pub running: bool,
+    pub pid: u32,
+    pub version: &'static str,
+    pub uptime_secs: u64,
+    pub state_dir: String,
+    pub ffmpeg_available: bool,
+    pub hub: HubStatusView,
+    /// 本地队列与上传统计，与 `status` 命令输出同形。
+    pub queue: serde_json::Value,
+    pub accounts_summary: AccountsSummary,
+    pub rooms_summary: RoomsSummary,
+}
+
+/// `POST /api/v1/accounts/qr/start` 的响应。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QrStartView {
+    pub session_id: String,
+    /// 二维码内容（B 站登录链接）。
+    pub url: String,
+    /// `data:image/png;base64,…`，前端直接放进 `<img src>`。
+    pub qr_data_url: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QrStatus {
+    Pending,
+    Scanned,
+    Success,
+    Expired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct QrStatusView {
+    pub status: QrStatus,
+    pub message: String,
+    /// 登录成功后带上的账号。
+    pub account: Option<AccountView>,
+}
+
+/// 连通性测试的三项结果，对应 `POST /api/v1/hub/test`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubTestOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+/// 默认房间同步的三项结果，对应 `POST /api/v1/hub/sync`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubSyncOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub synced_count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// 内部状态
+// ---------------------------------------------------------------------------
+
+/// 一个已校验通过的登录会话。
+struct SessionSlot {
+    session: Session,
+    /// 每次重新登录加一。任务带着启动时的 epoch，旧会话的失败事件据此被忽略。
+    epoch: u64,
+}
+
+/// 一个房间任务。
+struct TaskSlot {
+    uid: u64,
+    epoch: u64,
+    spawned_at: Instant,
+    /// 任务刚起的一瞬间可能还没来得及记下句柄。
+    handle: Option<JoinHandle<()>>,
+}
+
+struct Inner {
+    settings: RuntimeSettings,
+    plan: Scheduler,
+    sessions: HashMap<u64, SessionSlot>,
+    tasks: HashMap<u64, TaskSlot>,
+    /// 启动即失败的房间：退避截止时间。
+    retry_at: HashMap<u64, Instant>,
+    failures: HashMap<u64, u32>,
+    /// 已经记过「等待可用账号」日志的房间，避免每次对账都重复记。
+    waiting: HashSet<u64>,
+    next_epoch: u64,
+}
+
+struct RoomExitEvent {
+    uid: u64,
+    epoch: u64,
+    exit: RoomExit,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HubHealth {
+    connected: Option<bool>,
+    last_check_ms: Option<i64>,
+    last_error: Option<String>,
+    default_rooms_sync_ms: Option<i64>,
+}
+
+#[derive(Default)]
+struct UploadLog {
+    streak: u32,
+    last_error: Option<String>,
+}
+
+struct QrSession {
+    #[allow(dead_code)]
+    auth_code: String,
+    status: QrStatus,
+    message: String,
+    expires_at_ms: i64,
+    account: Option<AccountView>,
+    /// 成功或失效的时刻，用来决定何时清理。
+    finished_at: Option<Instant>,
+}
+
+/// 还不知道 uid、要联网校验后才能入库的 Cookie。
+struct PendingImport {
+    raw: String,
+    cookie_file: PathBuf,
+    source: String,
+}
+
+/// 常驻录制运行时。
+pub struct RecorderRuntime {
+    state_dir: PathBuf,
+    store: SharedStore,
+    /// 任务用来找回运行时的弱引用；在 [`Self::start`] 里设好。
+    me: OnceLock<Weak<RecorderRuntime>>,
+    inner: Mutex<Inner>,
+    exit_tx: mpsc::UnboundedSender<RoomExitEvent>,
+    settings_tx: watch::Sender<RuntimeSettings>,
+    shutdown_tx: watch::Sender<bool>,
+    shutting_down: Arc<AtomicBool>,
+    hub: Mutex<HubHealth>,
+    upload_log: Mutex<UploadLog>,
+    uploader: Mutex<Option<Uploader>>,
+    /// 保证同一时刻只有一个上传在跑：后台循环与手动 flush 互斥。
+    upload_gate: tokio::sync::Mutex<()>,
+    /// 每个账号最近一次校验到期可以重试的时间。
+    retry_verify: Mutex<HashMap<u64, Instant>>,
+    /// 每个房间最近一次尝试补全信息的时间。
+    enriched_at: Mutex<HashMap<u64, Instant>>,
+    qr: Mutex<HashMap<String, QrSession>>,
+    background: Mutex<Vec<JoinHandle<()>>>,
+    /// 上次探测 ffmpeg 用的路径，变了才重新探测。
+    ffmpeg_checked: Mutex<String>,
+    ffmpeg_available: AtomicBool,
+    started_at: Instant,
+}
+
+/// 拿锁。临界区里的数据结构在任何退出路径上都保持完整，所以中毒后直接继续用：
+/// 一次 panic 不应该让整个控制台从此打不开。
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl RecorderRuntime {
+    /// 启动运行时：导入启动种子、校验账号、起后台循环，然后把所有权交给调用方。
+    ///
+    /// 这个函数本身不联网：账号校验在后台任务里做，控制台可以立刻打开。
+    pub async fn start(state: &Path, options: RuntimeOptions) -> Result<Arc<Self>> {
+        let state_dir = std::path::absolute(state)?;
+        ensure_private_dir(&state_dir.join("cookies"))?;
+        let store = SharedStore::open(&state_dir)?;
+        let (settings, pending) = Self::seed(&store, &state_dir, &options)?;
+
+        let capacity = settings.account_capacity;
+        let (settings_tx, _) = watch::channel(settings.clone());
+        let (shutdown_tx, _) = watch::channel(false);
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        let runtime = Arc::new(Self {
+            state_dir: state_dir.clone(),
+            store,
+            me: OnceLock::new(),
+            inner: Mutex::new(Inner {
+                settings,
+                plan: Scheduler::new(&[], capacity),
+                sessions: HashMap::new(),
+                tasks: HashMap::new(),
+                retry_at: HashMap::new(),
+                failures: HashMap::new(),
+                waiting: HashSet::new(),
+                next_epoch: 1,
+            }),
+            exit_tx,
+            settings_tx,
+            shutdown_tx,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            hub: Mutex::new(HubHealth::default()),
+            upload_log: Mutex::new(UploadLog::default()),
+            uploader: Mutex::new(None),
+            upload_gate: tokio::sync::Mutex::new(()),
+            retry_verify: Mutex::new(HashMap::new()),
+            enriched_at: Mutex::new(HashMap::new()),
+            qr: Mutex::new(HashMap::new()),
+            background: Mutex::new(Vec::new()),
+            ffmpeg_checked: Mutex::new(String::new()),
+            ffmpeg_available: AtomicBool::new(false),
+            started_at: Instant::now(),
+        });
+        let _ = runtime.me.set(Arc::downgrade(&runtime));
+
+        runtime.spawn_background(RecorderRuntime::upload_loop);
+        runtime.spawn_background(RecorderRuntime::hub_loop);
+        runtime.spawn_background(RecorderRuntime::reconcile_loop);
+        runtime.spawn_background(move |weak| RecorderRuntime::exit_loop(weak, exit_rx));
+        runtime.spawn_background(move |weak| async move {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.verify_startup_accounts(pending).await;
+        });
+        runtime.refresh_ffmpeg(true).await;
+        runtime.rebalance();
+        info!(
+            target: "liveloom_recorder::runtime",
+            "录制运行时已启动：{}",
+            runtime.summary()
+        );
+        Ok(runtime)
+    }
+
+    /// 后台任务找回运行时用的句柄。
+    fn handle(&self) -> Option<Arc<Self>> {
+        self.me.get().and_then(Weak::upgrade)
+    }
+
+    /// 起一个后台任务。
+    ///
+    /// 任务只拿到弱引用：空闲等待期间不阻止运行时被释放，要干活时再升级成
+    /// 强引用。这样调用方丢掉 `Arc` 就能停掉一切，不依赖显式关闭。
+    fn spawn_background<F, Fut>(&self, task: F)
+    where
+        F: FnOnce(Weak<Self>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let Some(weak) = self.me.get().cloned() else {
+            return;
+        };
+        let mut background = locked(&self.background);
+        // 顺手清掉已经跑完的一次性任务（比如启动时的账号校验）。
+        background.retain(|handle| !handle.is_finished());
+        background.push(tokio::spawn(task(weak)));
+    }
+
+    /// 一句话摘要，写进启动日志。
+    fn summary(&self) -> String {
+        let settings = self.settings();
+        let count = |read: Result<Vec<u64>>| read.map(|items| items.len()).unwrap_or(0);
+        let accounts = count(self.store.with(|store| {
+            Ok(store
+                .managed_accounts()?
+                .into_iter()
+                .map(|a| a.uid)
+                .collect())
+        }));
+        let rooms = count(self.store.with(|store| {
+            Ok(store
+                .managed_rooms()?
+                .into_iter()
+                .map(|r| r.room_id)
+                .collect())
+        }));
+        let hub = HubEndpoint::from_settings(&settings)
+            .ok()
+            .flatten()
+            .map(|endpoint| endpoint.describe())
+            .unwrap_or_else(|| "未配置".to_string());
+        format!(
+            "{} 个账号，{} 个房间，中心站 {hub}，单账号容量 {}",
+            accounts, rooms, settings.account_capacity
+        )
+    }
+
+    /// 当前设置（副本）。
+    pub fn settings(&self) -> RuntimeSettings {
+        locked(&self.inner).settings.clone()
+    }
+
+    pub fn settings_view(&self) -> SettingsView {
+        SettingsView::from(&self.settings())
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    /// 最近一次探测的结果：ffmpeg 是否可用。
+    pub fn ffmpeg_available(&self) -> bool {
+        self.ffmpeg_available.load(Ordering::Relaxed)
+    }
+
+    /// 某个账号的 Cookie 文件路径：<state>/cookies/uid-<uid>.txt。
+    fn cookie_path(&self, uid: u64) -> PathBuf {
+        self.state_dir
+            .join("cookies")
+            .join(format!("uid-{uid}.txt"))
+    }
+
+    // -----------------------------------------------------------------
+    // 启动：导入种子
+    // -----------------------------------------------------------------
+
+    /// 把启动种子并进运行时设置，返回 `(设置, 需要联网校验后才能入库的 Cookie)`。
+    ///
+    /// 原则是「只填空位」：设置里已有的值一律保留，启动参数只负责第一次启动
+    /// 或补上缺失的字段。唯一例外是 `--account-capacity`，它是显式覆盖。
+    fn seed(
+        store: &SharedStore,
+        state_dir: &Path,
+        options: &RuntimeOptions,
+    ) -> Result<(RuntimeSettings, Vec<PendingImport>)> {
+        let mut settings = store.with(|store| store.settings())?;
+        let previous = settings.clone();
+        let first_run = !store.with(|store| store.settings_saved())?;
+        let mut pending = Vec::new();
+
+        // 中心站地址与 socket：只填空着的那个。
+        if non_empty(&settings.server_url).is_none() {
+            if let Some(server) = non_empty(&options.server_url) {
+                settings.server_url = Some(HubEndpoint::server(server)?.describe());
+            }
+        }
+        if non_empty(&settings.socket_path).is_none() {
+            if let Some(socket) = &options.socket_path {
+                let candidate = RuntimeSettings {
+                    socket_path: Some(socket.to_string_lossy().into_owned()),
+                    ..RuntimeSettings::default()
+                };
+                match HubEndpoint::from_settings(&candidate) {
+                    Ok(Some(endpoint)) => {
+                        settings.socket_path = Some(socket_path_text(&endpoint));
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!("忽略 --socket：{error:#}"),
+                }
+            }
+        }
+
+        // 节点令牌：已保存的优先。环境变量不一样时提醒一声，免得用户以为改了没生效。
+        match (non_empty(&options.node_token), settings.node_token.is_set()) {
+            (Some(token), false) => settings.node_token = Secret::from_raw(token),
+            (Some(token), true) if Secret::from_raw(token) != settings.node_token => {
+                warn!(
+                    "环境变量 LIVELOOM_NODE_TOKEN 与已保存的节点令牌不同；以已保存的为准，需要更换请在控制台里修改"
+                );
+            }
+            _ => {}
+        }
+
+        if let Some(capacity) = options.account_capacity {
+            settings.account_capacity = capacity.max(1);
+        }
+
+        if let Some(path) = &options.config {
+            match scheduler::read_config(path) {
+                Ok(file) => {
+                    if first_run && options.account_capacity.is_none() {
+                        if let Some(capacity) = file.capacity {
+                            settings.account_capacity = capacity;
+                        }
+                    }
+                    for account in &file.accounts {
+                        if let Err(error) = import_cookie_file(
+                            store,
+                            &account.cookie_file,
+                            account_source::CONFIG,
+                            &mut pending,
+                        ) {
+                            warn!("导入配置里的账号失败：{error:#}");
+                        }
+                    }
+                    for room in &file.rooms {
+                        upsert_local_room(store, *room)?;
+                    }
+                }
+                Err(error) => warn!("导入配置失败 {}：{error:#}", path.display()),
+            }
+        }
+
+        for room in &options.rooms {
+            upsert_local_room(store, *room)?;
+        }
+
+        if let Some(path) = &options.bili_cookie_file {
+            if let Err(error) = import_cookie_file(store, path, account_source::FILE, &mut pending)
+            {
+                warn!("导入 Cookie 文件失败 {}：{error:#}", path.display());
+            }
+        }
+        if let Some(raw) = non_empty(&options.bili_cookie) {
+            if let Err(error) = import_env_cookie(store, state_dir, raw, &mut pending) {
+                warn!("导入 LIVELOOM_BILI_COOKIE 失败：{error:#}");
+            }
+        }
+        if let Err(error) = discover_cookie_files(store, state_dir, &mut pending) {
+            warn!("查找已有 Cookie 文件失败：{error:#}");
+        }
+
+        if settings != previous {
+            store.with(|store| store.save_settings(&settings))?;
+        }
+        Ok((settings, pending))
+    }
+
+    // -----------------------------------------------------------------
+    // 后台循环
+    // -----------------------------------------------------------------
+
+    async fn upload_loop(weak: Weak<Self>) {
+        let mut ticker = tokio::time::interval(UPLOAD_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // 订阅要趁运行时还在：Sender 就在运行时里。
+        let Some(this) = weak.upgrade() else {
+            return;
+        };
+        let mut settings_rx = this.settings_tx.subscribe();
+        let mut shutdown = this.shutdown_tx.subscribe();
+        this.reload_uploader();
+        drop(this);
+
+        let mut reload = false;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                // 设置变了：重载上传器，并立刻补传一次。
+                changed = settings_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    reload = true;
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if reload {
+                this.reload_uploader();
+                reload = false;
+            }
+            this.upload_once(false).await;
+        }
+    }
+
+    /// 按当前设置重建上传器。上传目标没变时什么都不做，也就不会重复打日志。
+    fn reload_uploader(&self) {
+        let settings = self.settings();
+        let next = match HubEndpoint::from_settings(&settings) {
+            Err(error) => Err(format!("{error:#}")),
+            Ok(None) => Ok(None),
+            Ok(Some(_)) if !settings.node_token.is_set() => {
+                Err("已配置中心站地址，但尚未配置节点令牌（node_token），无法上传".to_string())
+            }
+            Ok(Some(endpoint)) => Uploader::for_endpoint(endpoint, settings.node_token.clone())
+                .map(Some)
+                .map_err(|error| format!("{error:#}")),
+        };
+        match next {
+            Ok(uploader) => {
+                if self.replace_uploader(uploader) {
+                    let current = locked(&self.uploader);
+                    match current.as_ref() {
+                        Some(uploader) => info!("上传目标已就绪：{}", uploader.batches_url()),
+                        None => info!("未配置上传目标，数据暂存在本地队列"),
+                    }
+                }
+            }
+            Err(message) => {
+                if self.replace_uploader(None) {
+                    warn!("上传不可用：{message}");
+                }
+                locked(&self.hub).last_error = Some(message);
+            }
+        }
+    }
+
+    /// 换掉当前上传器，返回上传目标是否真的变了。
+    fn replace_uploader(&self, next: Option<Uploader>) -> bool {
+        let mut current = locked(&self.uploader);
+        let changed = match (current.as_ref(), next.as_ref()) {
+            (Some(before), Some(after)) => before.batches_url() != after.batches_url(),
+            (None, None) => false,
+            _ => true,
+        };
+        *current = next;
+        changed
+    }
+
+    /// 发一轮。返回 `None` 表示没有可用的上传目标。
+    async fn upload_once(&self, manual: bool) -> Option<Result<usize>> {
+        let uploader = locked(&self.uploader).clone();
+        let uploader = uploader?;
+        // 同一时刻只跑一个上传：后台循环与手动补传互斥，避免重复取批次。
+        let _serial = self.upload_gate.lock().await;
+        let result = uploader.flush(&self.store).await;
+        self.record_upload_result(&result, manual);
+        Some(result)
+    }
+
+    fn record_upload_result(&self, result: &Result<usize>, manual: bool) {
+        match result {
+            Ok(sent) => {
+                let recovered = {
+                    let mut log = locked(&self.upload_log);
+                    let recovered = log.streak > 0;
+                    log.streak = 0;
+                    log.last_error = None;
+                    recovered
+                };
+                // 没东西可发时不打日志：每 15 秒一条「已上传 0 批」只是噪音。
+                if *sent > 0 {
+                    info!("已上传 {sent} 批");
+                } else if recovered {
+                    info!("上传已恢复");
+                }
+                self.note_hub_contact(true, None);
+            }
+            Err(error) => {
+                // 传输层错误（连不上、超时）说明中心站不可达；被拒绝、载荷
+                // 有问题时中心站明明是通的，不该把连接状态标成断开。
+                let transport = error.downcast_ref::<reqwest::Error>().is_some();
+                let message = format!("{error:#}");
+                {
+                    let mut log = locked(&self.upload_log);
+                    log.streak = log.streak.saturating_add(1);
+                    let first_or_changed = log.last_error.as_deref() != Some(message.as_str());
+                    log.last_error = Some(message.clone());
+                    // 中心站断了会每 15 秒失败一次：只在第一次、原因变化时，
+                    // 以及之后每隔一阵记一条，不把控制台的日志刷满。
+                    if manual || first_or_changed || log.streak.is_multiple_of(UPLOAD_LOG_EVERY) {
+                        warn!("上传失败（已连续失败 {} 次）：{message}", log.streak);
+                    }
+                }
+                self.note_hub_contact(!transport, Some(message));
+            }
+        }
+    }
+
+    /// 记一次与中心站的接触，更新连接状态；状态翻转时记一条日志。
+    fn note_hub_contact(&self, connected: bool, error: Option<String>) {
+        let changed = {
+            let mut hub = locked(&self.hub);
+            let changed = hub.connected != Some(connected);
+            hub.connected = Some(connected);
+            hub.last_check_ms = Some(now_ms());
+            hub.last_error = error;
+            changed
+        };
+        if changed {
+            if connected {
+                info!("中心站连接正常");
+            } else {
+                warn!("中心站连接中断");
+            }
+        }
+    }
+
+    async fn hub_loop(weak: Weak<Self>) {
+        let Some(this) = weak.upgrade() else {
+            return;
+        };
+        let mut settings_rx = this.settings_tx.subscribe();
+        let mut shutdown = this.shutdown_tx.subscribe();
+        drop(this);
+        let mut first = true;
+        loop {
+            if !first {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                let interval = Duration::from_secs(this.settings().sync_interval_secs);
+                drop(this);
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    // 设置变了立刻同步一次：用户改完地址不用等下一个周期。
+                    changed = settings_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            }
+            first = false;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.hub_tick().await;
+        }
+    }
+
+    /// 一个同步周期：探活 + （可选）拉取默认房间。
+    async fn hub_tick(&self) {
+        let settings = self.settings();
+        let Ok(Some(client)) = HubClient::from_settings(&settings) else {
+            return;
+        };
+        let result = client.test_connection().await;
+        // 只要 /health 有响应就算「连得上」；令牌被拒是另一个问题，写进 last_error。
+        self.note_hub_contact(
+            result.reachable,
+            (!result.ok).then(|| result.message.clone()),
+        );
+        if settings.hub_default_rooms_enabled && result.ok && client.token_configured() {
+            let _ = self.sync_default_rooms().await;
+        }
+    }
+
+    async fn reconcile_loop(weak: Weak<Self>) {
+        let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if this.is_shutting_down() {
+                return;
+            }
+            this.reconcile().await;
+        }
+    }
+
+    /// 一次对账：把内存里的调度状态和数据库里的房间、账号对齐。
+    async fn reconcile(&self) {
+        self.recover_cooled_accounts();
+        self.rebalance();
+        self.prune_qr_sessions();
+        self.refresh_ffmpeg(false).await;
+        self.enrich_room_metadata().await;
+        self.retry_unverified_accounts().await;
+    }
+
+    async fn exit_loop(weak: Weak<Self>, mut exits: mpsc::UnboundedReceiver<RoomExitEvent>) {
+        while let Some(event) = exits.recv().await {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.handle_room_exit(event);
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 账号
+    // -----------------------------------------------------------------
+
+    /// 启动时逐个校验已登记的账号，再把没有 uid 的 Cookie 联网核实后入库。
+    ///
+    /// 串行进行：一次只打一个 nav 请求，对 B 站温和一点。账号多、网络差时
+    /// 这会持续一会儿，但控制台不受影响——每个账号校验完就立刻可以开始录。
+    async fn verify_startup_accounts(self: Arc<Self>, pending: Vec<PendingImport>) {
+        let Ok(accounts) = self.store.with(|store| store.managed_accounts()) else {
+            return;
+        };
+        if accounts.is_empty() && pending.is_empty() {
+            return;
+        }
+        for account in &accounts {
+            if self.is_shutting_down() {
+                return;
+            }
+            let _ = self.verify(account).await;
+        }
+        for import in pending {
+            if self.is_shutting_down() {
+                return;
+            }
+            if let Err(error) = self.import_verified(import).await {
+                warn!("校验 Cookie 失败：{error:#}");
+            }
+        }
+        let available = locked(&self.inner).sessions.len();
+        info!("账号校验完成：{available} 个可用");
+        self.rebalance();
+    }
+
+    /// 用 Cookie 文件重新校验一个账号，并同步内存与数据库里的状态。
+    async fn verify(&self, account: &ManagedAccount) -> Result<AccountStatus> {
+        let uid = account.uid;
+        // 先占住「最近校验过」的位置，对账循环才不会在同一个账号上重复校验。
+        locked(&self.retry_verify).insert(uid, Instant::now() + UNVERIFIED_RETRY);
+        let connected = match bilibili::credential_from_file(&account.cookie_file) {
+            Ok(credential) => match Session::connect(credential).await {
+                Ok(session) => {
+                    if session.uid != uid {
+                        // 文件里的 Cookie 其实是另一个账号：以校验结果为准。
+                        info!(
+                            "登记为 uid={uid} 的 Cookie 实际属于 uid={}，按实际账号登记",
+                            session.uid
+                        );
+                        self.store.with(|store| {
+                            let source = account.source.clone();
+                            let username = session.username.clone();
+                            store.delete_managed_account(uid)?;
+                            store.upsert_managed_account(&ManagedAccount {
+                                uid: session.uid,
+                                username,
+                                cookie_file: account.cookie_file.clone(),
+                                source,
+                                status: AccountStatus::Healthy,
+                                status_reason: None,
+                                cooldown_until_ms: None,
+                                updated_at_ms: now_ms(),
+                            })
+                        })?;
+                    }
+                    self.activate(session)?;
+                    return Ok(AccountStatus::Healthy);
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        let error = match connected {
+            Ok(()) => return Ok(AccountStatus::Healthy),
+            Err(error) => error,
+        };
+
+        let status = classify_verify_error(&format!("{error:#}"));
+        let cooldown_until_ms = if status == AccountStatus::Cooling {
+            AccountFailure::Throttled
+                .cooldown()
+                .map(|after| now_ms() + after.as_millis() as i64)
+        } else {
+            None
+        };
+        let reason = format!("{error:#}");
+        match status {
+            AccountStatus::Dead => warn!("账号 {uid} 登录态失效，需要重新登录：{reason}"),
+            AccountStatus::Cooling => warn!("账号 {uid} 被 B 站临时风控，稍后自动重试：{reason}"),
+            _ => warn!("账号 {uid} 暂时无法校验（网络问题？），稍后自动重试：{reason}"),
+        }
+        self.store.with(|store| {
+            store.update_account_health(uid, status, Some(&reason), cooldown_until_ms, None)
+        })?;
+        self.detach(uid);
+        Ok(status)
+    }
+
+    /// Cookie 文件里没写 uid：联网校验，通过后才知道该登记成哪个账号。
+    async fn import_verified(&self, import: PendingImport) -> Result<()> {
+        let mut credential = BiliCredential::from_cookie_str(import.raw.trim());
+        credential
+            .validate_for_send()
+            .map_err(|reason| anyhow!("Cookie 不完整：{reason}"))?;
+        danmaku_kit::bili::buvid::ensure_buvid(&mut credential);
+        let session = Session::connect(credential).await?;
+        let uid = session.uid;
+        register_pending_account(
+            &self.store,
+            uid,
+            &import.cookie_file,
+            &import.source,
+            session.username.clone(),
+        )?;
+        if self
+            .store
+            .with(|store| store.tombstoned_accounts())?
+            .contains(&uid)
+        {
+            return Ok(());
+        }
+        self.activate(session)?;
+        Ok(())
+    }
+
+    /// 让一个校验通过的会话参与调度：登记为健康账号，并把等待中的房间分给它。
+    fn activate(&self, session: Session) -> Result<()> {
+        let uid = session.uid;
+        let username = session.username.clone();
+        self.store.with(|store| {
+            store.update_account_health(uid, AccountStatus::Healthy, None, None, Some(&username))
+        })?;
+        {
+            let mut inner = locked(&self.inner);
+            let epoch = inner.next_epoch;
+            inner.next_epoch += 1;
+            inner.plan.add_account(uid);
+            inner.plan.mark_healthy(uid);
+            inner.sessions.insert(uid, SessionSlot { session, epoch });
+        }
+        locked(&self.retry_verify).remove(&uid);
+        info!("B 站账号 uid={uid}（{username}）已就绪，可以分配房间");
+        self.rebalance();
+        Ok(())
+    }
+
+    /// 让一个账号退出调度，停掉它名下的所有任务。返回需要迁走的房间。
+    fn detach(&self, uid: u64) -> Vec<u64> {
+        let mut inner = locked(&self.inner);
+        let orphans = inner.plan.remove_account(uid);
+        inner.sessions.remove(&uid);
+        let stale: Vec<u64> = inner
+            .tasks
+            .iter()
+            .filter(|(_, slot)| slot.uid == uid)
+            .map(|(room, _)| *room)
+            .collect();
+        for room in &stale {
+            if let Some(handle) = take_task(&mut inner, *room) {
+                handle.abort();
+            }
+        }
+        orphans
+    }
+
+    /// 添加一个账号：校验 Cookie、落盘、登记、参与调度。
+    pub async fn add_cookie_account(&self, raw_cookie: &str) -> Result<AccountView, RuntimeError> {
+        let raw = raw_cookie.trim();
+        if raw.is_empty() {
+            return Err(RuntimeError::Invalid("Cookie 不能为空".to_string()));
+        }
+        let mut credential = BiliCredential::from_cookie_str(raw);
+        credential
+            .validate_for_send()
+            .map_err(|reason| RuntimeError::Invalid(format!("Cookie 不完整：{reason}")))?;
+        danmaku_kit::bili::buvid::ensure_buvid(&mut credential);
+        let session = Session::connect(credential)
+            .await
+            .map_err(|error| RuntimeError::Invalid(format!("B 站登录校验失败：{error:#}")))?;
+        let cookie_file = self.cookie_path(session.uid);
+        write_private_file(&cookie_file, raw).map_err(RuntimeError::from)?;
+        self.register_account(session)
+    }
+
+    /// 重新校验一个已登记的账号。
+    pub async fn recheck_account(&self, uid: u64) -> Result<AccountView, RuntimeError> {
+        let account = self
+            .store
+            .with(|store| store.managed_account(uid))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("账号 {uid} 不存在")))?;
+        self.verify(&account).await.map_err(RuntimeError::from)?;
+        self.account_view(uid)
+    }
+
+    /// 删除账号：停任务、删记录、删状态目录里的 Cookie 文件，房间迁给其它账号。
+    pub fn remove_account(&self, uid: u64) -> Result<(), RuntimeError> {
+        let account = self
+            .store
+            .with(|store| store.managed_account(uid))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("账号 {uid} 不存在")))?;
+        let orphans = self.detach(uid);
+        self.store.with(|store| {
+            store.delete_managed_account(uid)?;
+            // 记下「用户删过这个账号」：启动导入才不会把它再加回来。
+            store.tombstone_account(uid)
+        })?;
+        // 只删状态目录里的 Cookie 文件；--config 指向的外部文件是用户的，不动。
+        if account.cookie_file.starts_with(&self.state_dir) {
+            if let Err(error) = fs::remove_file(&account.cookie_file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "删除 Cookie 文件失败 {}：{error}",
+                        account.cookie_file.display()
+                    );
+                }
+            }
+        }
+        if !orphans.is_empty() {
+            info!("账号 {uid} 名下的房间 {orphans:?} 将迁给其它账号");
+        }
+        info!("已移除账号 uid={uid}");
+        self.rebalance();
+        Ok(())
+    }
+
+    /// 把一个校验通过的会话登记为受管账号（用户明确添加的，来源记为手动）。
+    /// 已有同 uid 的账号会被更新。
+    fn register_account(&self, session: Session) -> Result<AccountView, RuntimeError> {
+        let uid = session.uid;
+        let username = session.username.clone();
+        let source = self
+            .store
+            .with(|store| store.managed_account(uid))?
+            .map(|account| account.source)
+            .unwrap_or_else(|| account_source::MANUAL.to_string());
+        let cookie_file = self.cookie_path(uid);
+        self.store.with(|store| {
+            store.upsert_managed_account(&ManagedAccount {
+                uid,
+                username,
+                cookie_file,
+                source,
+                status: AccountStatus::Healthy,
+                status_reason: None,
+                cooldown_until_ms: None,
+                updated_at_ms: now_ms(),
+            })
+        })?;
+        // 用户明确添加了这个账号：撤掉之前可能留下的删除标记。
+        self.store.with(|store| store.untombstone_account(uid))?;
+        self.activate(session).map_err(RuntimeError::from)?;
+        self.account_view(uid)
+    }
+
+    pub fn accounts_view(&self) -> Result<AccountsView> {
+        let capacity = self.settings().account_capacity;
+        let rows = self.store.with(|store| store.managed_accounts())?;
+        let assignments = locked(&self.inner).plan.assignments_snapshot();
+        let mut accounts: Vec<AccountView> = rows
+            .into_iter()
+            .map(|row| {
+                let mut assigned_rooms: Vec<u64> = assignments
+                    .iter()
+                    .filter(|(_, uid)| **uid == row.uid)
+                    .map(|(room, _)| *room)
+                    .collect();
+                assigned_rooms.sort_unstable();
+                AccountView::from_row(row, assigned_rooms)
+            })
+            .collect();
+        accounts.sort_by_key(|account| account.uid);
+        Ok(AccountsView { capacity, accounts })
+    }
+
+    pub fn account_view(&self, uid: u64) -> Result<AccountView, RuntimeError> {
+        let row = self
+            .store
+            .with(|store| store.managed_account(uid))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("账号 {uid} 不存在")))?;
+        Ok(AccountView::from_row(
+            row,
+            assigned_rooms_of(&self.inner, uid),
+        ))
+    }
+
+    // -----------------------------------------------------------------
+    // 扫码登录
+    // -----------------------------------------------------------------
+
+    /// 向 B 站申请登录二维码，并开始后台轮询扫码状态。
+    pub async fn start_qr_login(&self) -> Result<QrStartView, RuntimeError> {
+        self.prune_qr_sessions();
+        let qr = danmaku_kit::bili::login::request_tv_qr(bilibili::USER_AGENT)
+            .await
+            .map_err(|error| RuntimeError::Invalid(format!("获取登录二维码失败：{error}")))?;
+        let png = bilibili::qr_png(&qr.url, QR_MODULE_PX).map_err(RuntimeError::from)?;
+        let session_id = uuid::Uuid::new_v4().simple().to_string();
+        let expires_at_ms = now_ms() + QR_TTL.as_millis() as i64;
+        locked(&self.qr).insert(
+            session_id.clone(),
+            QrSession {
+                auth_code: qr.auth_code.clone(),
+                status: QrStatus::Pending,
+                message: "等待扫码".to_string(),
+                expires_at_ms,
+                account: None,
+                finished_at: None,
+            },
+        );
+        // 二维码内容与 auth_code 都不进日志。
+        info!("已发起扫码登录（二维码 {} 秒内有效）", QR_TTL.as_secs());
+        let poll_session = session_id.clone();
+        self.spawn_background(move |weak| Self::poll_qr_session(weak, poll_session, qr.auth_code));
+        Ok(QrStartView {
+            session_id,
+            url: qr.url,
+            qr_data_url: format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(png)
+            ),
+            expires_at_ms,
+        })
+    }
+
+    /// 查询扫码状态。
+    pub fn poll_qr_login(&self, session_id: &str) -> Option<QrStatusView> {
+        self.prune_qr_sessions();
+        let sessions = locked(&self.qr);
+        let session = sessions.get(session_id)?;
+        Some(QrStatusView {
+            status: session.status,
+            message: session.message.clone(),
+            account: session.account.clone(),
+        })
+    }
+
+    fn set_qr_status(&self, session_id: &str, status: QrStatus, message: impl Into<String>) {
+        let mut sessions = locked(&self.qr);
+        if let Some(session) = sessions.get_mut(session_id) {
+            session.status = status;
+            session.message = message.into();
+            if matches!(status, QrStatus::Success | QrStatus::Expired) {
+                session.finished_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// 轮询到成功、过期或超时为止。
+    async fn poll_qr_session(weak: Weak<Self>, session_id: String, auth_code: String) {
+        let deadline = Instant::now() + QR_TTL;
+        loop {
+            tokio::time::sleep(QR_POLL_INTERVAL).await;
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if this.is_shutting_down() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                this.set_qr_status(&session_id, QrStatus::Expired, "二维码已过期，请重新获取");
+                return;
+            }
+            let polled =
+                danmaku_kit::bili::login::poll_tv_qr(bilibili::USER_AGENT, &auth_code).await;
+            match polled {
+                Ok(QrPollResult::Success(success)) => {
+                    this.finish_qr_login(&session_id, *success).await;
+                    return;
+                }
+                Ok(QrPollResult::Scanned { message }) => {
+                    this.set_qr_status(&session_id, QrStatus::Scanned, message);
+                }
+                Ok(QrPollResult::Pending { message }) => {
+                    this.set_qr_status(&session_id, QrStatus::Pending, message);
+                }
+                Ok(QrPollResult::Expired { message }) => {
+                    this.set_qr_status(&session_id, QrStatus::Expired, message);
+                    return;
+                }
+                // 网络抖动：不算失败，下一轮接着问。
+                Err(error) => this.set_qr_status(
+                    &session_id,
+                    QrStatus::Pending,
+                    format!("轮询扫码状态失败，稍后重试：{error}"),
+                ),
+            }
+        }
+    }
+
+    async fn finish_qr_login(
+        &self,
+        session_id: &str,
+        success: danmaku_kit::bili::login::LoginSuccess,
+    ) {
+        let session = match Session::connect(success.credential).await {
+            Ok(session) => session,
+            Err(error) => {
+                self.set_qr_status(
+                    session_id,
+                    QrStatus::Expired,
+                    format!("扫码成功但登录态校验失败，请重新扫码：{error:#}"),
+                );
+                return;
+            }
+        };
+        let cookie_file = self.cookie_path(session.uid);
+        // 只写 cookie 本体：文件里不放 access_token，避免凭据扩散。
+        let registered = write_private_file(&cookie_file, &success.cookie).and_then(|()| {
+            self.register_account(session)
+                .map_err(|error| anyhow::anyhow!("{error:#}"))
+        });
+        match registered {
+            Ok(account) => {
+                info!(
+                    "扫码登录成功：uid={} 昵称={}",
+                    account.uid, account.username
+                );
+                let mut sessions = locked(&self.qr);
+                if let Some(entry) = sessions.get_mut(session_id) {
+                    entry.status = QrStatus::Success;
+                    entry.message = format!("登录成功：{}", account.username);
+                    entry.account = Some(account);
+                    entry.finished_at = Some(Instant::now());
+                }
+            }
+            Err(error) => {
+                warn!("保存扫码登录结果失败：{error:#}");
+                self.set_qr_status(
+                    session_id,
+                    QrStatus::Expired,
+                    format!("登录成功但保存失败：{error:#}"),
+                );
+            }
+        }
+    }
+
+    /// 清掉早就结束的扫码会话。
+    fn prune_qr_sessions(&self) {
+        locked(&self.qr).retain(|_, session| match session.finished_at {
+            // 结束的会话再留一会儿，让前端来得及读到最终状态。
+            Some(finished) => finished.elapsed() < QR_RETENTION,
+            None => now_ms() < session.expires_at_ms + QR_RETENTION.as_millis() as i64,
+        });
+    }
+
+    // -----------------------------------------------------------------
+    // 房间
+    // -----------------------------------------------------------------
+
+    /// 添加房间，返回它在控制台里的样子。
+    ///
+    /// `input` 可以是房间号，也可以是 B 站直播间链接或 `b23.tv` 短链接。
+    /// 有已登录账号时顺带把主播、标题、封面补全；探测失败不影响添加。
+    pub async fn add_room(
+        &self,
+        input: &str,
+        remark: Option<String>,
+    ) -> Result<RoomView, RuntimeError> {
+        let room_id = bilibili::resolve_room_input(input)
+            .await
+            .map_err(|error| RuntimeError::Invalid(format!("{error:#}")))?;
+        if self
+            .store
+            .with(|store| store.managed_room(room_id))?
+            .is_some()
+        {
+            return Err(RuntimeError::Conflict(format!("房间 {room_id} 已在列表中")));
+        }
+        let session = any_session(&self.inner);
+        let metadata = match session {
+            Some(session) => Self::probe_room(&session, room_id).await,
+            None => None,
+        };
+        let now = now_ms();
+        let metadata = metadata.as_ref();
+        let room = ManagedRoom {
+            room_id,
+            source: room_source::LOCAL.to_string(),
+            enabled: true,
+            remark: normalize_optional(remark.as_deref()),
+            streamer_uid: metadata.and_then(|meta| meta.streamer_uid.clone()),
+            streamer_name: metadata.and_then(|meta| meta.streamer_name.clone()),
+            title: metadata.and_then(|meta| meta.title.clone()),
+            avatar_url: metadata.and_then(|meta| meta.avatar_url.clone()),
+            cover_url: metadata.and_then(|meta| meta.cover_url.clone()),
+            guild: metadata.and_then(|meta| meta.guild.clone()),
+            audio_subtitle_enabled: None,
+            ai_analysis_enabled: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        self.store.with(|store| store.upsert_managed_room(&room))?;
+        // 用户手动添加（包括把删掉的中心站默认房间加回来）：撤掉删除标记。
+        self.store.with(|store| store.untombstone_room(room_id))?;
+        match (&room.streamer_name, &room.title) {
+            (Some(name), Some(title)) => info!("已添加房间 {room_id}（{name}：{title}）"),
+            _ => info!("已添加房间 {room_id}"),
+        }
+        self.rebalance();
+        self.room_view(room_id)
+    }
+
+    /// 修改房间设置：启停、备注、是否单独开关转写 / 分析。
+    pub fn update_room(&self, room_id: u64, patch: RoomPatch) -> Result<RoomView, RuntimeError> {
+        let mut room = self
+            .store
+            .with(|store| store.managed_room(room_id))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
+        let mut resumed = false;
+        if let Some(enabled) = patch.enabled {
+            if enabled != room.enabled {
+                room.enabled = enabled;
+                if enabled {
+                    resumed = true;
+                } else {
+                    self.stop_room_task(room_id);
+                }
+            }
+        }
+        if let Some(remark) = patch.remark {
+            room.remark = normalize_optional(Some(&remark));
+        }
+        if let Some(enabled) = patch.audio_subtitle_enabled {
+            room.audio_subtitle_enabled = enabled;
+        }
+        if let Some(enabled) = patch.ai_analysis_enabled {
+            room.ai_analysis_enabled = enabled;
+        }
+        room.updated_at_ms = now_ms();
+        self.store.with(|store| store.upsert_managed_room(&room))?;
+        if !room.enabled {
+            // 任务被停掉后没有 Capture 替它收尾，这里把状态落成 stopped。
+            let _ = self
+                .store
+                .with(|store| capture::save_status(store, room_id, Phase::Stopped, None));
+            info!("已暂停房间 {room_id}");
+        } else if resumed {
+            info!("已启用房间 {room_id}");
+        }
+        self.rebalance();
+        self.room_view(room_id)
+    }
+
+    /// 删除房间。中心站下发的房间删掉后记一个标记，同步时不再加回来。
+    pub fn remove_room(&self, room_id: u64) -> Result<(), RuntimeError> {
+        let room = self
+            .store
+            .with(|store| store.managed_room(room_id))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
+        self.stop_room_task(room_id);
+        let from_hub = room.source == room_source::HUB;
+        self.store.with(|store| {
+            store.delete_managed_room(room_id)?;
+            if from_hub {
+                store.tombstone_room(room_id)?;
+            }
+            store.clear_capture_status(&room_id.to_string())
+        })?;
+        if from_hub {
+            info!(
+                "已删除中心站下发的房间 {room_id}；之后的默认房间同步不会再加回来，需要恢复请手动添加"
+            );
+        } else {
+            info!("已删除房间 {room_id}");
+        }
+        Ok(())
+    }
+
+    /// 房间元信息（主播、标题、封面、公会）。探测不到就返回 `None`。
+    async fn probe_room(session: &Session, room_id: u64) -> Option<RoomMetadata> {
+        let full = tokio::time::timeout(
+            ROOM_PROBE_TIMEOUT,
+            bilibili::probe_room(&session.api, room_id),
+        )
+        .await;
+        if let Ok(Ok((room, _))) = full {
+            return Some(RoomMetadata::from(room));
+        }
+        // 完整探测失败（未开播、缺开播时间……）时退一步只取基础信息。
+        let basic =
+            tokio::time::timeout(ROOM_PROBE_TIMEOUT, session.api.get_room_info(room_id)).await;
+        match basic {
+            Ok(Ok(info)) => Some(RoomMetadata {
+                streamer_uid: info
+                    .room
+                    .uid
+                    .filter(|uid| *uid > 0)
+                    .map(|uid| uid.to_string()),
+                streamer_name: non_empty(&Some(info.room.uname)).map(str::to_string),
+                title: non_empty(&Some(info.room.title)).map(str::to_string),
+                avatar_url: info.room.avatar,
+                cover_url: info.room.cover,
+                guild: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 给还没补全过信息的房间补主播、标题、封面。每个周期最多探一个房间。
+    async fn enrich_room_metadata(&self) {
+        let now = Instant::now();
+        let Some(session) = any_session(&self.inner) else {
+            return;
+        };
+        let Ok(rooms) = self.store.with(|store| store.managed_rooms()) else {
+            return;
+        };
+        let target = rooms.into_iter().find(|room| {
+            room.enabled
+                && room.streamer_name.is_none()
+                && locked(&self.enriched_at)
+                    .get(&room.room_id)
+                    .is_none_or(|at| *at <= now)
+        });
+        let Some(room) = target else {
+            return;
+        };
+        // 先记下尝试时间：探测失败也要隔一阵再试，不能每个周期都去打 B 站。
+        locked(&self.enriched_at).insert(room.room_id, now + ENRICH_RETRY);
+        let Some(metadata) = Self::probe_room(&session, room.room_id).await else {
+            return;
+        };
+        let mut updated = room;
+        updated.streamer_uid = metadata.streamer_uid;
+        updated.streamer_name = metadata.streamer_name;
+        updated.title = metadata.title;
+        updated.avatar_url = metadata.avatar_url;
+        updated.cover_url = metadata.cover_url;
+        updated.guild = metadata.guild;
+        updated.updated_at_ms = now_ms();
+        if let Err(error) = self.store.with(|store| store.upsert_managed_room(&updated)) {
+            warn!("保存房间 {} 的信息失败：{error:#}", updated.room_id);
+        }
+    }
+
+    pub fn rooms_view(&self) -> Result<Vec<RoomView>> {
+        let rows = self.store.with(|store| store.managed_rooms())?;
+        let statuses = self.store.with(|store| store.capture_statuses())?;
+        let assigned = assigned_uids(&self.inner);
+        rows.into_iter()
+            .map(|row| {
+                let uid = assigned.get(&row.room_id).copied();
+                room_view(row, uid, &statuses)
+            })
+            .collect()
+    }
+
+    pub fn room_view(&self, room_id: u64) -> Result<RoomView, RuntimeError> {
+        let row = self
+            .store
+            .with(|store| store.managed_room(room_id))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
+        let statuses = self.store.with(|store| store.capture_statuses())?;
+        let assigned = assigned_uids(&self.inner).get(&room_id).copied();
+        room_view(row, assigned, &statuses).map_err(RuntimeError::from)
+    }
+
+    // -----------------------------------------------------------------
+    // 中心站
+    // -----------------------------------------------------------------
+
+    /// 测试与中心站的连接。
+    pub async fn test_hub(&self) -> Result<HubTestOutcome, RuntimeError> {
+        let settings = self.settings();
+        let Some(client) = HubClient::from_settings(&settings)? else {
+            return Ok(HubTestOutcome {
+                ok: false,
+                message: "尚未配置中心站地址（server_url 或 socket_path）".to_string(),
+                latency_ms: 0,
+            });
+        };
+        let result = client.test_connection().await;
+        self.note_hub_contact(
+            result.reachable,
+            (!result.ok).then(|| result.message.clone()),
+        );
+        Ok(HubTestOutcome {
+            ok: result.ok,
+            message: result.message,
+            latency_ms: result.latency_ms,
+        })
+    }
+
+    /// 立即从中心站拉一次默认房间。
+    pub async fn sync_default_rooms(&self) -> Result<HubSyncOutcome, RuntimeError> {
+        let not_configured = |message: &str| HubSyncOutcome {
+            ok: false,
+            message: message.to_string(),
+            synced_count: 0,
+        };
+        let settings = self.settings();
+        let Some(client) = HubClient::from_settings(&settings)? else {
+            return Ok(not_configured(
+                "尚未配置中心站地址（server_url 或 socket_path）",
+            ));
+        };
+        if !client.token_configured() {
+            return Ok(not_configured(
+                "尚未配置节点令牌（node_token），无法拉取默认房间",
+            ));
+        }
+        let fetched = match client.fetch_default_rooms_response().await {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                let message = format!("拉取默认房间失败：{error}");
+                warn!("{message}");
+                return Ok(not_configured(&message));
+            }
+        };
+        let (synced_count, message) = match fetched {
+            // 老版本中心站没有这个接口：不是错误，节点照常工作。
+            RoomsResponse::NotFound => (
+                0,
+                "已连接中心站（服务端暂未提供默认房间下发接口）".to_string(),
+            ),
+            RoomsResponse::Rooms(rooms) => {
+                let count = self.apply_default_rooms(&rooms)?;
+                (count, format!("已同步中心站下发的 {count} 个默认房间"))
+            }
+        };
+        locked(&self.hub).default_rooms_sync_ms = Some(now_ms());
+        Ok(HubSyncOutcome {
+            ok: true,
+            message,
+            synced_count,
+        })
+    }
+
+    /// 把中心站下发的默认房间并进房间表，返回现在有多少个中心站房间。
+    fn apply_default_rooms(&self, rooms: &[HubDefaultRoom]) -> Result<usize> {
+        let tombstoned = self.store.with(|store| store.tombstoned_rooms())?;
+        let mut stopped = Vec::new();
+        for default in rooms {
+            // 用户在控制台里删掉的默认房间不再加回来。
+            if tombstoned.contains(&default.room_id) {
+                continue;
+            }
+            let existing = self
+                .store
+                .with(|store| store.managed_room(default.room_id))?;
+            match existing {
+                None => {
+                    let now = now_ms();
+                    self.store.with(|store| {
+                        store.upsert_managed_room(&ManagedRoom {
+                            room_id: default.room_id,
+                            source: room_source::HUB.to_string(),
+                            enabled: default.enabled,
+                            remark: default.remark.clone(),
+                            streamer_uid: None,
+                            streamer_name: None,
+                            title: None,
+                            avatar_url: None,
+                            cover_url: None,
+                            guild: None,
+                            audio_subtitle_enabled: None,
+                            ai_analysis_enabled: None,
+                            created_at_ms: now,
+                            updated_at_ms: now,
+                        })
+                    })?;
+                    info!("中心站下发了默认房间 {}，已加入列表", default.room_id);
+                }
+                Some(mut existing) if existing.source == room_source::HUB => {
+                    // 中心站是这些房间的来源：它说停用就停用，备注变了就跟着变。
+                    let mut changed = false;
+                    if existing.enabled != default.enabled {
+                        existing.enabled = default.enabled;
+                        changed = true;
+                        if !default.enabled {
+                            stopped.push(existing.room_id);
+                        }
+                    }
+                    if existing.remark != default.remark {
+                        existing.remark = default.remark.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        existing.updated_at_ms = now_ms();
+                        self.store
+                            .with(|store| store.upsert_managed_room(&existing))?;
+                    }
+                }
+                // 用户自己添加过的房间：不动他的设置。
+                Some(_) => {}
+            }
+        }
+        for room in stopped {
+            self.stop_room_task(room);
+        }
+        self.rebalance();
+        Ok(self
+            .store
+            .with(|store| store.managed_rooms())?
+            .iter()
+            .filter(|room| room.source == room_source::HUB)
+            .count())
+    }
+
+    pub fn hub_status_view(&self) -> Result<HubStatusView> {
+        let settings = self.settings();
+        let endpoint = HubEndpoint::from_settings(&settings).ok().flatten();
+        let default_rooms_count = self
+            .store
+            .with(|store| store.managed_rooms())?
+            .iter()
+            .filter(|room| room.source == room_source::HUB)
+            .count();
+        let health = locked(&self.hub).clone();
+        Ok(HubStatusView {
+            mode: endpoint.as_ref().map_or("none", HubEndpoint::mode),
+            server_url: settings.server_url.clone(),
+            socket_path: settings.socket_path.clone(),
+            token_configured: settings.node_token.is_set(),
+            token_masked: settings.node_token.masked(),
+            connected: health.connected,
+            last_check_ms: health.last_check_ms,
+            last_error: health.last_error,
+            default_rooms_sync_ms: health.default_rooms_sync_ms,
+            default_rooms_count,
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // 设置
+    // -----------------------------------------------------------------
+
+    /// 更新设置：只改请求里出现的字段，校验后立即生效。
+    pub async fn update_settings(
+        &self,
+        patch: SettingsPatch,
+    ) -> Result<SettingsView, RuntimeError> {
+        let invalid = |message: String| RuntimeError::Invalid(message);
+        let mut settings = self.settings();
+
+        if let Some(server) = &patch.server_url {
+            // 空串表示清掉。
+            settings.server_url = match non_empty(&Some(server.clone())) {
+                Some(server) => Some(
+                    HubEndpoint::server(server)
+                        .map_err(|error| invalid(format!("{error:#}")))?
+                        .describe(),
+                ),
+                None => None,
+            };
+        }
+        if let Some(socket) = &patch.socket_path {
+            let candidate = RuntimeSettings {
+                socket_path: Some(socket.trim().to_string()),
+                ..RuntimeSettings::default()
+            };
+            // 这里必须报错而不是忽略：用户是在页面上明确保存这个值的。
+            settings.socket_path = HubEndpoint::from_settings(&candidate)
+                .map_err(|error| invalid(format!("{error:#}")))?
+                .map(|endpoint| socket_path_text(&endpoint));
+        }
+        if patch.clear_node_token {
+            settings.node_token = Secret::default();
+        } else if let Some(token) = non_empty(&patch.node_token) {
+            if token.chars().any(char::is_control) {
+                return Err(invalid(
+                    "节点令牌不能包含换行、制表符等控制字符".to_string(),
+                ));
+            }
+            settings.node_token = Secret::from_raw(token);
+        }
+        if let Some(capacity) = patch.account_capacity {
+            if capacity == 0 {
+                return Err(invalid("单账号容量至少为 1".to_string()));
+            }
+            settings.account_capacity = capacity;
+        }
+        if let Some(enabled) = patch.hub_default_rooms_enabled {
+            settings.hub_default_rooms_enabled = enabled;
+        }
+        if let Some(secs) = patch.sync_interval_secs {
+            if !(SYNC_INTERVAL_RANGE.0..=SYNC_INTERVAL_RANGE.1).contains(&secs) {
+                return Err(invalid(format!(
+                    "同步间隔必须在 {}–{} 秒之间",
+                    SYNC_INTERVAL_RANGE.0, SYNC_INTERVAL_RANGE.1
+                )));
+            }
+            settings.sync_interval_secs = secs;
+        }
+        if let Some(pipeline) = &patch.pipeline {
+            if let Some(audio) = &pipeline.audio_subtitle {
+                let config = &mut settings.pipeline.audio_subtitle;
+                if let Some(value) = audio.enabled {
+                    config.enabled = value;
+                }
+                if let Some(value) = &audio.provider {
+                    config.provider = value.trim().to_string();
+                }
+                if let Some(value) = &audio.base_url {
+                    config.base_url = value.trim().to_string();
+                }
+                if audio.clear_api_key {
+                    config.api_key = Secret::default();
+                } else if let Some(value) = non_empty(&audio.api_key) {
+                    config.api_key = Secret::from_raw(value);
+                }
+                if let Some(value) = &audio.model {
+                    config.model = value.trim().to_string();
+                }
+                if let Some(value) = &audio.language {
+                    config.language = value.trim().to_string();
+                }
+                if let Some(value) = audio.chunk_secs {
+                    config.chunk_secs = value;
+                }
+                if let Some(value) = audio.skip_silence {
+                    config.skip_silence = value;
+                }
+                if let Some(value) = audio.max_asr_minutes_per_session {
+                    config.max_asr_minutes_per_session = value;
+                }
+                if let Some(value) = &audio.ffmpeg_path {
+                    config.ffmpeg_path = value.trim().to_string();
+                }
+            }
+            if let Some(analysis) = &pipeline.ai_analysis {
+                let config = &mut settings.pipeline.ai_analysis;
+                if let Some(value) = analysis.enabled {
+                    config.enabled = value;
+                }
+                if let Some(value) = &analysis.base_url {
+                    config.base_url = value.trim().to_string();
+                }
+                if analysis.clear_api_key {
+                    config.api_key = Secret::default();
+                } else if let Some(value) = non_empty(&analysis.api_key) {
+                    config.api_key = Secret::from_raw(value);
+                }
+                if let Some(value) = &analysis.model {
+                    config.model = value.trim().to_string();
+                }
+                if let Some(value) = analysis.include_danmaku_context {
+                    config.include_danmaku_context = value;
+                }
+                if let Some(value) = analysis.max_chat_tokens_per_session {
+                    config.max_chat_tokens_per_session = value;
+                }
+            }
+        }
+        settings.pipeline.validate().map_err(invalid)?;
+        // 有效端点必须合法：宁可当场拒绝，也不要让上传器在后台悄悄罢工。
+        HubEndpoint::from_settings(&settings).map_err(|error| invalid(format!("{error:#}")))?;
+
+        self.store
+            .with(|store| store.save_settings(&settings))
+            .map_err(RuntimeError::from)?;
+        {
+            let mut inner = locked(&self.inner);
+            inner.settings = settings.clone();
+            inner.plan.set_capacity(settings.account_capacity);
+        }
+        // 上传循环与同步循环 watch 着这个通道，收到就重载配置。
+        let _ = self.settings_tx.send(settings.clone());
+        self.refresh_ffmpeg(false).await;
+        self.rebalance();
+        info!("设置已更新");
+        Ok(SettingsView::from(&settings))
+    }
+
+    /// 探测 ffmpeg 是否可用。路径没变就不重复探测。
+    async fn refresh_ffmpeg(&self, force: bool) {
+        let path = self.settings().pipeline.audio_subtitle.ffmpeg_path.clone();
+        if !force && *locked(&self.ffmpeg_checked) == path {
+            return;
+        }
+        // 要起一个子进程，放到阻塞线程池里做，不占异步工作线程。
+        let probe = path.clone();
+        let available = tokio::task::spawn_blocking(move || detect_ffmpeg(&probe))
+            .await
+            .unwrap_or(false);
+        *locked(&self.ffmpeg_checked) = path;
+        let previous = self.ffmpeg_available.swap(available, Ordering::Relaxed);
+        if previous != available {
+            if available {
+                info!("ffmpeg 可用");
+            } else {
+                info!("未找到可用的 ffmpeg；启用音频转字幕前需要先安装");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 状态与补传
+    // -----------------------------------------------------------------
+
+    pub fn status_view(&self) -> Result<StatusView> {
+        let queue = self.store.with(|store| store.status())?;
+        let rooms = self.rooms_view()?;
+        Ok(StatusView {
+            running: !self.is_shutting_down(),
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION"),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            state_dir: self.state_dir.display().to_string(),
+            ffmpeg_available: self.ffmpeg_available.load(Ordering::Relaxed),
+            hub: self.hub_status_view()?,
+            queue,
+            accounts_summary: self.accounts_view()?.summary(),
+            rooms_summary: RoomsSummary::from_rooms(&rooms),
+        })
+    }
+
+    /// 立即补传一次，返回送达的批数。
+    pub async fn flush_now(&self) -> Result<usize, RuntimeError> {
+        match self.upload_once(true).await {
+            Some(result) => result.map_err(RuntimeError::from),
+            None => Err(RuntimeError::Invalid(
+                "尚未配置可用的上传目标：请在设置里填写中心站地址与节点令牌".to_string(),
+            )),
+        }
+    }
+
+    /// 停掉所有房间任务与后台循环。
+    pub fn shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let _ = self.shutdown_tx.send(true);
+        let rooms: Vec<u64> = {
+            let mut inner = locked(&self.inner);
+            let rooms = inner.tasks.keys().copied().collect::<Vec<_>>();
+            for room in &rooms {
+                if let Some(handle) = take_task(&mut inner, *room) {
+                    handle.abort();
+                }
+            }
+            rooms
+        };
+        for room in rooms {
+            let _ = self
+                .store
+                .with(|store| capture::save_status(store, room, Phase::Stopped, None));
+        }
+        for handle in locked(&self.background).drain(..) {
+            handle.abort();
+        }
+        info!("已停止全部录制任务与后台循环");
+    }
+
+    // -----------------------------------------------------------------
+    // 调度
+    // -----------------------------------------------------------------
+
+    /// 把启用的房间分给可用账号：能分的立刻起任务，分不到的留在等待队列。
+    ///
+    /// 可以随时调用，重复调用没有副作用：已经有任务的房间不会被再分一次。
+    fn rebalance(&self) {
+        let Some(this) = self.handle() else {
+            return;
+        };
+        let enabled: Vec<u64> = match self.store.with(|store| store.managed_rooms()) {
+            Ok(rooms) => rooms
+                .into_iter()
+                .filter(|room| room.enabled)
+                .map(|room| room.room_id)
+                .collect(),
+            Err(error) => {
+                warn!("读取房间列表失败，无法调度：{error:#}");
+                return;
+            }
+        };
+        let enabled_set: HashSet<u64> = enabled.iter().copied().collect();
+        let now = Instant::now();
+        let mut launches = Vec::new();
+        let mut newly_waiting = Vec::new();
+        {
+            let mut inner = locked(&self.inner);
+            for room_id in enabled {
+                if inner.tasks.contains_key(&room_id) {
+                    inner.waiting.remove(&room_id);
+                    continue;
+                }
+                // 启动即失败、还在退避期里的房间先不动。
+                if inner.retry_at.get(&room_id).is_some_and(|at| *at > now) {
+                    continue;
+                }
+                match inner.plan.assign(room_id) {
+                    Some(uid) => {
+                        let Some(slot) = inner.sessions.get(&uid) else {
+                            inner.plan.unassign(room_id);
+                            continue;
+                        };
+                        let (epoch, session) = (slot.epoch, slot.session.clone());
+                        inner.tasks.insert(
+                            room_id,
+                            TaskSlot {
+                                uid,
+                                epoch,
+                                spawned_at: now,
+                                handle: None,
+                            },
+                        );
+                        inner.waiting.remove(&room_id);
+                        launches.push((room_id, uid, epoch, session));
+                    }
+                    None => {
+                        if inner.waiting.insert(room_id) {
+                            newly_waiting.push(room_id);
+                        }
+                    }
+                }
+            }
+            // 被删掉、停用的房间不再占着「等待中」的名额。
+            inner.waiting.retain(|room| enabled_set.contains(room));
+        }
+        for (room_id, uid, epoch, session) in launches {
+            self.launch_room(&this, room_id, uid, epoch, session);
+        }
+        if !newly_waiting.is_empty() {
+            newly_waiting.sort_unstable();
+            info!("房间 {newly_waiting:?} 暂无可用账号，已进入等待队列；登录账号后会自动开录");
+        }
+    }
+
+    /// 起一个房间的录制任务。
+    fn launch_room(&self, this: &Arc<Self>, room_id: u64, uid: u64, epoch: u64, session: Session) {
+        let weak = Arc::downgrade(this);
+        let state = self.state_dir.clone();
+        let handle = tokio::spawn(async move {
+            let result = room_loop(state, session, room_id).await;
+            // 运行时已经没了就没什么可上报的。
+            let Some(runtime) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(exit) => {
+                    let _ = runtime.exit_tx.send(RoomExitEvent { uid, epoch, exit });
+                }
+                Err(error) => runtime.room_task_failed(room_id, uid, epoch, &error),
+            }
+        });
+        let mut inner = locked(&self.inner);
+        // 任务可能已经结束并被清理；只有仍是这一代时才记下句柄。
+        if let Some(slot) = inner.tasks.get_mut(&room_id) {
+            if slot.uid == uid && slot.epoch == epoch {
+                slot.handle = Some(handle);
+            }
+        }
+    }
+
+    /// 房间任务以错误退出：解绑，按指数退避延迟重排。
+    fn room_task_failed(&self, room_id: u64, uid: u64, epoch: u64, error: &anyhow::Error) {
+        let delay = {
+            let mut inner = locked(&self.inner);
+            let Some(slot) = inner.tasks.get(&room_id) else {
+                return;
+            };
+            if slot.uid != uid || slot.epoch != epoch {
+                return;
+            }
+            // 跑了一阵才挂的不算「一启动就失败」，计数从头来。
+            let stable = slot.spawned_at.elapsed() >= STABLE_RUN;
+            if let Some(handle) = take_task(&mut inner, room_id) {
+                handle.abort();
+            }
+            let failures = if stable {
+                1
+            } else {
+                inner
+                    .failures
+                    .get(&room_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            };
+            inner.failures.insert(room_id, failures);
+            let delay = reconnect_delay(failures.saturating_sub(1));
+            inner.retry_at.insert(room_id, Instant::now() + delay);
+            delay
+        };
+        let _ = self.store.with(|store| {
+            capture::save_status(
+                store,
+                room_id,
+                Phase::Retrying,
+                Some(format!(
+                    "任务异常退出：{}；{} 秒后重试",
+                    format_args!("{error:#}"),
+                    delay.as_secs()
+                )),
+            )
+        });
+        warn!(
+            "Room {room_id}: 任务异常退出：{error:#}；{} 秒后重新调度",
+            delay.as_secs()
+        );
+        self.rebalance();
+    }
+
+    /// 房间任务的退出事件：账号出问题时把该账号名下的房间迁给别的账号。
+    fn handle_room_exit(&self, event: RoomExitEvent) {
+        let RoomExitEvent { uid, epoch, exit } = event;
+        match exit {
+            RoomExit::AccountFailure(failure) => {
+                let retry = failure.cooldown();
+                let orphans = {
+                    let mut inner = locked(&self.inner);
+                    // 这个账号已经重新登录过：旧会话的失败不代表新会话。
+                    if inner.sessions.get(&uid).map(|slot| slot.epoch) != Some(epoch) {
+                        return;
+                    }
+                    let orphans = inner
+                        .plan
+                        .mark_unhealthy(uid, format!("{failure:?}"), retry);
+                    // 登录态真失效了：这个会话不能再用了。风控则留着，冷却后还能用。
+                    if retry.is_none() {
+                        inner.sessions.remove(&uid);
+                        inner.plan.remove_account(uid);
+                    }
+                    let stale: Vec<u64> = inner
+                        .tasks
+                        .iter()
+                        .filter(|(_, slot)| slot.uid == uid && slot.epoch == epoch)
+                        .map(|(room, _)| *room)
+                        .collect();
+                    for room in stale {
+                        if let Some(handle) = take_task(&mut inner, room) {
+                            handle.abort();
+                        }
+                        inner.failures.remove(&room);
+                        inner.retry_at.remove(&room);
+                    }
+                    orphans
+                };
+                let cooldown_until_ms = retry.map(|after| now_ms() + after.as_millis() as i64);
+                let status = if retry.is_some() {
+                    warn!(
+                        "账号 {uid} 被 B 站临时风控，冷却 {} 秒后恢复；房间 {orphans:?} 迁给其它账号",
+                        retry.map_or(0, |after| after.as_secs())
+                    );
+                    AccountStatus::Cooling
+                } else {
+                    warn!("账号 {uid} 登录态失效，需要重新登录；房间 {orphans:?} 迁给其它账号");
+                    AccountStatus::Dead
+                };
+                let _ = self.store.with(|store| {
+                    store.update_account_health(
+                        uid,
+                        status,
+                        Some(&format!("{failure:?}")),
+                        cooldown_until_ms,
+                        None,
+                    )
+                });
+            }
+        }
+        self.rebalance();
+    }
+
+    /// 停掉一个房间的任务并清掉它的退避状态。任务不在的话什么都不做。
+    fn stop_room_task(&self, room_id: u64) {
+        let handle = {
+            let mut inner = locked(&self.inner);
+            inner.failures.remove(&room_id);
+            inner.retry_at.remove(&room_id);
+            inner.waiting.remove(&room_id);
+            take_task(&mut inner, room_id)
+        };
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
+    /// 冷却到期的账号恢复为健康，等待中的房间随即可以分过去。
+    fn recover_cooled_accounts(&self) {
+        let recovered: Vec<u64> = {
+            let mut inner = locked(&self.inner);
+            let mut recovered = Vec::new();
+            for (uid, health) in inner.plan.health_snapshot() {
+                if let Health::Cooling { until, .. } = health {
+                    if until <= Instant::now() {
+                        inner.plan.mark_healthy(uid);
+                        recovered.push(uid);
+                    }
+                }
+            }
+            recovered
+        };
+        for uid in recovered {
+            info!("账号 {uid} 冷却结束，恢复可用");
+            let _ = self.store.with(|store| {
+                store.update_account_health(uid, AccountStatus::Healthy, None, None, None)
+            });
+        }
+    }
+
+    /// 没校验通过的账号（多半是网络原因）隔一阵重试一次。
+    async fn retry_unverified_accounts(&self) {
+        let now = Instant::now();
+        let Ok(accounts) = self.store.with(|store| store.managed_accounts()) else {
+            return;
+        };
+        for account in accounts {
+            if account.status != AccountStatus::Unverified {
+                continue;
+            }
+            if locked(&self.retry_verify)
+                .get(&account.uid)
+                .is_some_and(|at| *at > now)
+            {
+                continue;
+            }
+            if self.is_shutting_down() {
+                return;
+            }
+            let _ = self.verify(&account).await;
+        }
+    }
+}
+
+/// 从调度状态里摘掉一个房间的任务，返回它的句柄（刚起的一瞬间可能还没记下来）。
+fn take_task(inner: &mut Inner, room_id: u64) -> Option<JoinHandle<()>> {
+    inner.plan.unassign(room_id);
+    inner.tasks.remove(&room_id).and_then(|slot| slot.handle)
+}
+
+/// 任意一个已校验的会话（用来探测房间信息）。
+fn any_session(inner: &Mutex<Inner>) -> Option<Session> {
+    locked(inner)
+        .sessions
+        .values()
+        .next()
+        .map(|slot| slot.session.clone())
+}
+
+/// 房间 → 负责它的账号。
+fn assigned_uids(inner: &Mutex<Inner>) -> HashMap<u64, u64> {
+    locked(inner)
+        .tasks
+        .iter()
+        .map(|(room, slot)| (*room, slot.uid))
+        .collect()
+}
+
+/// 某个账号当前负责的房间（升序）。
+fn assigned_rooms_of(inner: &Mutex<Inner>, uid: u64) -> Vec<u64> {
+    let mut rooms = locked(inner).plan.rooms_of(uid).to_vec();
+    rooms.sort_unstable();
+    rooms
+}
+
+/// socket 端点在设置里存的样子：纯路径，不带 `unix:` 前缀。
+fn socket_path_text(endpoint: &HubEndpoint) -> String {
+    endpoint.describe().trim_start_matches("unix:").to_string()
+}
+
+impl Drop for RecorderRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 视图之间的换算
+// ---------------------------------------------------------------------------
+
+impl AccountView {
+    fn from_row(row: ManagedAccount, assigned_rooms: Vec<u64>) -> Self {
+        Self {
+            uid: row.uid,
+            username: row.username,
+            status: row.status,
+            status_reason: row.status_reason,
+            cooldown_until_ms: row.cooldown_until_ms,
+            assigned_rooms,
+            cookie_file: row.cookie_file.display().to_string(),
+            source: row.source,
+            updated_at_ms: row.updated_at_ms,
+        }
+    }
+}
+
+impl AccountsView {
+    fn summary(&self) -> AccountsSummary {
+        let count = |status: AccountStatus| {
+            self.accounts
+                .iter()
+                .filter(|account| account.status == status)
+                .count()
+        };
+        let healthy = count(AccountStatus::Healthy);
+        AccountsSummary {
+            total: self.accounts.len(),
+            healthy,
+            cooling: count(AccountStatus::Cooling),
+            dead: count(AccountStatus::Dead),
+            capacity_total: healthy * self.capacity,
+            capacity_used: self
+                .accounts
+                .iter()
+                .map(|account| account.assigned_rooms.len())
+                .sum(),
+        }
+    }
+}
+
+/// 把一行房间记录变成控制台里的样子。
+///
+/// 阶段这样判定：停用的显示 `paused`；有任务的显示采集任务上报的阶段
+/// （还没上报时是 `pending`）；启用了但没任务的显示 `waiting_slot`。
+fn room_view(
+    row: ManagedRoom,
+    assigned_uid: Option<u64>,
+    statuses: &[serde_json::Value],
+) -> Result<RoomView> {
+    let room_key = serde_json::Value::String(row.room_id.to_string());
+    let live = statuses.iter().find(|status| status["room_id"] == room_key);
+    let (phase, assigned_uid, last_heartbeat_ms, last_error, next_retry_at_ms) = if !row.enabled {
+        (phase::PAUSED, None, None, None, None)
+    } else if let Some(uid) = assigned_uid {
+        match live {
+            Some(status) => (
+                status["phase"].as_str().unwrap_or(phase::PENDING),
+                Some(uid),
+                status["last_heartbeat_ms"].as_i64(),
+                status["last_error"].as_str(),
+                status["next_retry_at_ms"].as_i64(),
+            ),
+            None => (phase::PENDING, Some(uid), None, None, None),
+        }
+    } else {
+        (phase::WAITING_SLOT, None, None, None, None)
+    };
+    Ok(RoomView {
+        room_id: row.room_id,
+        source: row.source,
+        enabled: row.enabled,
+        remark: row.remark,
+        streamer_uid: row.streamer_uid,
+        streamer_name: row.streamer_name,
+        title: row.title,
+        avatar_url: row.avatar_url,
+        cover_url: row.cover_url,
+        // 控制台只展示「有没有公会」，不区分「不知道」和「没有」。
+        guild: row.guild.flatten(),
+        assigned_uid,
+        phase: phase.to_string(),
+        last_heartbeat_ms,
+        last_error: last_error.map(str::to_string),
+        next_retry_at_ms,
+        audio_subtitle_enabled: row.audio_subtitle_enabled,
+        ai_analysis_enabled: row.ai_analysis_enabled,
+        created_at_ms: row.created_at_ms,
+    })
+}
+
+impl RoomsSummary {
+    fn from_rooms(rooms: &[RoomView]) -> Self {
+        let count = |name: &str| rooms.iter().filter(|room| room.phase == name).count();
+        Self {
+            total: rooms.len(),
+            enabled: rooms.iter().filter(|room| room.enabled).count(),
+            connected: count("connected"),
+            waiting_for_live: count("waiting_for_live"),
+            retrying: count("retrying"),
+            waiting_slot: count(phase::WAITING_SLOT),
+            paused: count(phase::PAUSED),
+        }
+    }
+}
+
+/// 房间元信息：添加房间时从 B 站取回的展示信息。
+struct RoomMetadata {
+    streamer_uid: Option<String>,
+    streamer_name: Option<String>,
+    title: Option<String>,
+    avatar_url: Option<String>,
+    cover_url: Option<String>,
+    guild: Option<Option<String>>,
+}
+
+impl From<capture::Room> for RoomMetadata {
+    fn from(room: capture::Room) -> Self {
+        Self {
+            streamer_uid: Some(room.streamer_uid),
+            streamer_name: Some(room.streamer_name),
+            title: Some(room.title),
+            avatar_url: room.avatar_url,
+            cover_url: room.cover_url,
+            guild: room.guild,
+        }
+    }
+}
+
+/// 三态可选字段：字段缺省 = 不动，`null` = 恢复默认，`true`/`false` = 单独指定。
+///
+/// serde 默认把 `null` 读成外层 `None`，和「字段没出现」分不开，所以要用这个。
+fn double_option<'de, T, D>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// 备注之类的可选文本：空白串按「没填」处理。
+fn normalize_optional(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 把一次「校验登录态」的失败归类成账号状态。
+///
+/// `Session::connect` 的错误是格式化后的文本，只能按内容判断：
+///
+/// - `-352`：临时风控，冷却后多半能恢复；
+/// - nav 接口说没登录（`登录态无效`）或 `-101`：Cookie 真的失效了；
+/// - 其它（超时、连不上、DNS 失败）：不知道，过一会儿再试。
+pub fn classify_verify_error(message: &str) -> AccountStatus {
+    if message.contains("-352") {
+        AccountStatus::Cooling
+    } else if message.contains("登录态无效") || message.contains("-101") {
+        AccountStatus::Dead
+    } else {
+        AccountStatus::Unverified
+    }
+}
+
+/// 把一个 Cookie 登记为待校验账号（uid 已知时用）。
+///
+/// 已有同 uid 的账号、或用户删过这个账号时不覆盖。
+fn register_pending_account(
+    store: &SharedStore,
+    uid: u64,
+    cookie_file: &Path,
+    source: &str,
+    username: String,
+) -> Result<()> {
+    if store
+        .with(|store| store.tombstoned_accounts())?
+        .contains(&uid)
+    {
+        return Ok(());
+    }
+    if store.with(|store| store.managed_account(uid))?.is_some() {
+        return Ok(());
+    }
+    store.with(|store| {
+        store.upsert_managed_account(&ManagedAccount {
+            uid,
+            username,
+            cookie_file: cookie_file.to_path_buf(),
+            source: source.to_string(),
+            status: AccountStatus::Unverified,
+            status_reason: None,
+            cooldown_until_ms: None,
+            updated_at_ms: now_ms(),
+        })
+    })
+}
+
+/// 把一段 Cookie 原文登记为受管账号。文件里没写 uid 的留给联网校验。
+fn import_cookie_text(
+    store: &SharedStore,
+    raw: &str,
+    cookie_file: &Path,
+    source: &str,
+    pending: &mut Vec<PendingImport>,
+) -> Result<()> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("Cookie 文件为空：{}", cookie_file.display());
+    }
+    match bilibili::claimed_uid(raw) {
+        Some(uid) => register_pending_account(store, uid, cookie_file, source, String::new()),
+        None => {
+            pending.push(PendingImport {
+                raw: raw.to_string(),
+                cookie_file: cookie_file.to_path_buf(),
+                source: source.to_string(),
+            });
+            Ok(())
+        }
+    }
+}
+
+/// 读取一个 Cookie 文件并登记。路径按绝对路径保存，换工作目录也找得到。
+fn import_cookie_file(
+    store: &SharedStore,
+    path: &Path,
+    source: &str,
+    pending: &mut Vec<PendingImport>,
+) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("读取 Cookie 文件失败：{}", path.display()))?;
+    import_cookie_text(store, &raw, &path, source, pending)
+}
+
+/// 环境变量 `LIVELOOM_BILI_COOKIE`：落成文件后登记，文件已存在时以文件为准。
+fn import_env_cookie(
+    store: &SharedStore,
+    state_dir: &Path,
+    raw: &str,
+    pending: &mut Vec<PendingImport>,
+) -> Result<()> {
+    let raw = raw.trim();
+    let path = match bilibili::claimed_uid(raw) {
+        Some(uid) => state_dir.join("cookies").join(format!("uid-{uid}.txt")),
+        None => state_dir.join("bili-cookie.txt"),
+    };
+    if path.exists() {
+        // 已经落过盘了：以文件为准（可能是控制台里更新过的）。
+        return import_cookie_file(store, &path, account_source::ENV, pending);
+    }
+    write_private_file(&path, raw)?;
+    import_cookie_text(store, raw, &path, account_source::ENV, pending)
+}
+
+/// 状态目录里已有的 Cookie 文件：<state>/cookies/*.txt 与旧的 <state>/bili-cookie.txt。
+fn discover_cookie_files(
+    store: &SharedStore,
+    state_dir: &Path,
+    pending: &mut Vec<PendingImport>,
+) -> Result<()> {
+    let mut files = Vec::new();
+    match fs::read_dir(state_dir.join("cookies")) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_cookie =
+                    path.is_file() && path.extension().is_some_and(|extension| extension == "txt");
+                if is_cookie {
+                    files.push(path);
+                }
+            }
+        }
+        // 这个目录还没建出来不是错误。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let legacy = state_dir.join("bili-cookie.txt");
+    if legacy.is_file() {
+        files.push(legacy);
+    }
+    for path in files {
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                if let Err(error) =
+                    import_cookie_text(store, &raw, &path, account_source::DISCOVERED, pending)
+                {
+                    warn!("忽略 Cookie 文件 {}：{error:#}", path.display());
+                }
+            }
+            Err(error) => {
+                warn!("读取 Cookie 文件失败 {}：{error}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--room` / `--config` 里的房间：已有的不动，没有的按本地房间添加。
+fn upsert_local_room(store: &SharedStore, room_id: u64) -> Result<()> {
+    if store.with(|store| store.managed_room(room_id))?.is_some() {
+        return Ok(());
+    }
+    let now = now_ms();
+    store.with(|store| {
+        store.upsert_managed_room(&ManagedRoom {
+            room_id,
+            source: room_source::LOCAL.to_string(),
+            enabled: true,
+            remark: None,
+            streamer_uid: None,
+            streamer_name: None,
+            title: None,
+            avatar_url: None,
+            cover_url: None,
+            guild: None,
+            audio_subtitle_enabled: None,
+            ai_analysis_enabled: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    /// 在一个干净的状态目录里起运行时。`TempDir` 由调用方拿住，别提前删了。
+    async fn start(dir: &Path, options: RuntimeOptions) -> Arc<RecorderRuntime> {
+        RecorderRuntime::start(dir, options)
+            .await
+            .expect("runtime should start")
+    }
+
+    /// 按浏览器发来的 JSON 构造房间补丁。
+    fn patch(body: serde_json::Value) -> RoomPatch {
+        serde_json::from_value(body).expect("room patch should deserialize")
+    }
+
+    /// 按浏览器发来的 JSON 构造设置补丁。
+    fn settings_patch(body: serde_json::Value) -> SettingsPatch {
+        serde_json::from_value(body).expect("settings patch should deserialize")
+    }
+
+    fn is_invalid<T>(result: Result<T, RuntimeError>) -> bool {
+        matches!(result, Err(RuntimeError::Invalid(_)))
+    }
+
+    fn is_not_found<T>(result: Result<T, RuntimeError>) -> bool {
+        matches!(result, Err(RuntimeError::NotFound(_)))
+    }
+
+    fn default_room(room_id: u64, enabled: bool, remark: Option<&str>) -> HubDefaultRoom {
+        HubDefaultRoom {
+            room_id,
+            enabled,
+            remark: remark.map(str::to_string),
+        }
+    }
+
+    /// 房间号 → 视图。顺序与数据库无关，断言起来稳定。
+    fn rooms_by_id(runtime: &RecorderRuntime) -> BTreeMap<u64, RoomView> {
+        runtime
+            .rooms_view()
+            .expect("rooms view")
+            .into_iter()
+            .map(|room| (room.room_id, room))
+            .collect()
+    }
+
+    #[test]
+    fn verify_failures_are_classified_for_the_user() {
+        // 风控：冷却后多半能恢复。
+        assert_eq!(
+            classify_verify_error("接口返回 -352：访问被风控"),
+            AccountStatus::Cooling
+        );
+        // 登录态真失效了：要重新登录。
+        assert_eq!(classify_verify_error("登录态无效"), AccountStatus::Dead);
+        assert_eq!(
+            classify_verify_error("code: -101, message: 账号未登录"),
+            AccountStatus::Dead
+        );
+        // 网络问题：不知道，过一会儿再试。
+        assert_eq!(classify_verify_error("请求超时"), AccountStatus::Unverified);
+        assert_eq!(
+            classify_verify_error("dns error"),
+            AccountStatus::Unverified
+        );
+    }
+
+    /// 先加房间、后登录账号：没有账号时房间进等待队列，而不是报错。
+    #[tokio::test]
+    async fn rooms_without_accounts_wait_for_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        assert!(runtime.rooms_view().unwrap().is_empty());
+
+        // 完整链接、缺协议的链接、纯房间号都认。
+        let room = runtime
+            .add_room(
+                "https://live.bilibili.com/527206?live_from=area",
+                Some("  测试房间 ".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(room.room_id, 527206);
+        assert_eq!(room.source, room_source::LOCAL);
+        assert!(room.enabled);
+        assert_eq!(room.remark.as_deref(), Some("测试房间"));
+        // 没有账号可分配：进等待队列。
+        assert_eq!(room.phase, phase::WAITING_SLOT);
+        assert_eq!(room.assigned_uid, None);
+        assert_eq!(room.audio_subtitle_enabled, None);
+        assert_eq!(
+            runtime
+                .add_room("live.bilibili.com/7", None)
+                .await
+                .unwrap()
+                .room_id,
+            7
+        );
+        assert_eq!(runtime.add_room(" 9 ", None).await.unwrap().room_id, 9);
+
+        // 重复添加与乱填的输入都会被拒绝。
+        assert!(matches!(
+            runtime.add_room("527206", None).await,
+            Err(RuntimeError::Conflict(_))
+        ));
+        for bad in [
+            "",
+            "abc",
+            "0",
+            "https://example.com/1",
+            "ftp://live.bilibili.com/1",
+        ] {
+            assert!(is_invalid(runtime.add_room(bad, None).await), "{bad:?}");
+        }
+
+        let status = runtime.status_view().unwrap();
+        assert!(status.running);
+        assert_eq!(status.rooms_summary.total, 3);
+        assert_eq!(status.rooms_summary.enabled, 3);
+        assert_eq!(status.rooms_summary.waiting_slot, 3);
+        assert_eq!(status.accounts_summary.total, 0);
+        assert_eq!(status.hub.mode, "none");
+    }
+
+    #[tokio::test]
+    async fn rooms_can_be_paused_resumed_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        runtime.add_room("7", None).await.unwrap();
+
+        let room = runtime
+            .update_room(7, patch(json!({ "enabled": false, "remark": "   " })))
+            .unwrap();
+        assert!(!room.enabled);
+        assert_eq!(room.phase, phase::PAUSED);
+        assert_eq!(room.remark, None);
+        // 停用的房间不算在等待队列里。
+        let status = runtime.status_view().unwrap();
+        assert_eq!(status.rooms_summary.paused, 1);
+        assert_eq!(status.rooms_summary.waiting_slot, 0);
+
+        // 三态开关：true/false 单独指定，null 跟回全局设置，省略不动。
+        let room = runtime
+            .update_room(
+                7,
+                patch(json!({ "audio_subtitle_enabled": true, "ai_analysis_enabled": false })),
+            )
+            .unwrap();
+        assert_eq!(room.audio_subtitle_enabled, Some(true));
+        assert_eq!(room.ai_analysis_enabled, Some(false));
+        let room = runtime
+            .update_room(7, patch(json!({ "remark": "夜班" })))
+            .unwrap();
+        assert_eq!(room.audio_subtitle_enabled, Some(true));
+        assert_eq!(room.remark.as_deref(), Some("夜班"));
+        let room = runtime
+            .update_room(
+                7,
+                patch(json!({ "audio_subtitle_enabled": null, "ai_analysis_enabled": null })),
+            )
+            .unwrap();
+        assert_eq!(room.audio_subtitle_enabled, None);
+        assert_eq!(room.ai_analysis_enabled, None);
+
+        let room = runtime
+            .update_room(7, patch(json!({ "enabled": true })))
+            .unwrap();
+        assert!(room.enabled);
+        assert_eq!(room.phase, phase::WAITING_SLOT);
+
+        assert!(is_not_found(runtime.update_room(99, patch(json!({})))));
+        assert!(is_not_found(runtime.remove_room(99)));
+        runtime.remove_room(7).unwrap();
+        assert!(is_not_found(runtime.room_view(7)));
+        assert!(is_not_found(runtime.remove_room(7)));
+        // 删掉之后还能再加回来。
+        runtime.add_room("7", None).await.unwrap();
+        assert_eq!(rooms_by_id(&runtime).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settings_mask_secrets_and_keep_them_on_empty_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        let view = runtime
+            .update_settings(settings_patch(json!({
+                "server_url": "https://hub.example.com/",
+                "node_token": "lln_2f8a1c9e7b3d4451",
+                "account_capacity": 3,
+                "pipeline": {
+                    "audio_subtitle": {
+                        "api_key": "sk-live-1234567890abcdef",
+                        "model": "  gpt-4o-mini  ",
+                        "skip_silence": false
+                    }
+                }
+            })))
+            .await
+            .unwrap();
+        assert_eq!(view.server_url.as_deref(), Some("https://hub.example.com"));
+        assert!(view.token_configured);
+        assert_eq!(view.token_masked.as_deref(), Some("lln_****4451"));
+        assert!(view.pipeline.audio_subtitle.api_key_configured);
+        assert_eq!(view.pipeline.audio_subtitle.model, "gpt-4o-mini");
+        assert!(!view.pipeline.audio_subtitle.skip_silence);
+        assert_eq!(view.account_capacity, 3);
+
+        // 浏览器能拿到的任何形态里都没有明文密钥。
+        let mut exposed = serde_json::to_string(&view).unwrap();
+        exposed.push_str(&serde_json::to_string(&runtime.settings_view()).unwrap());
+        exposed.push_str(&serde_json::to_string(&runtime.hub_status_view().unwrap()).unwrap());
+        exposed.push_str(&serde_json::to_string(&runtime.status_view().unwrap()).unwrap());
+        assert!(!exposed.contains("2f8a1c9e7b3d4451"));
+        assert!(!exposed.contains("sk-live"));
+        // 数据库里存的才是明文：上传、调用模型时要用。
+        let stored = runtime.store.with(|store| store.settings()).unwrap();
+        assert_eq!(stored.node_token.expose(), Some("lln_2f8a1c9e7b3d4451"));
+        assert_eq!(
+            stored.pipeline.audio_subtitle.api_key.expose(),
+            Some("sk-live-1234567890abcdef")
+        );
+
+        // 省略或留空都表示「保留原值」：前端回传打码值或空框不会把密钥冲掉。
+        let view = runtime
+            .update_settings(settings_patch(json!({
+                "node_token": "",
+                "account_capacity": 5,
+                "pipeline": { "audio_subtitle": { "api_key": "   " } }
+            })))
+            .await
+            .unwrap();
+        assert!(view.token_configured);
+        assert_eq!(view.token_masked.as_deref(), Some("lln_****4451"));
+        assert_eq!(view.account_capacity, 5);
+        assert!(view.pipeline.audio_subtitle.api_key_configured);
+
+        // 明确要清除才清除。
+        let view = runtime
+            .update_settings(settings_patch(json!({
+                "clear_node_token": true,
+                "pipeline": { "audio_subtitle": { "clear_api_key": true } }
+            })))
+            .await
+            .unwrap();
+        assert!(!view.token_configured);
+        assert_eq!(view.token_masked, None);
+        assert!(!view.pipeline.audio_subtitle.api_key_configured);
+        let stored = runtime.store.with(|store| store.settings()).unwrap();
+        assert!(!stored.node_token.is_set());
+        assert!(!stored.pipeline.audio_subtitle.api_key.is_set());
+    }
+
+    #[tokio::test]
+    async fn invalid_settings_are_rejected_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        let before = runtime.settings();
+        let rejected = [
+            json!({ "server_url": "ftp://hub.example.com" }),
+            // 明文 HTTP 只许回环地址：节点令牌不能明文过网。
+            json!({ "server_url": "http://hub.example.com" }),
+            json!({ "server_url": "https://user:pass@hub.example.com" }),
+            json!({ "server_url": "not a url" }),
+            json!({ "node_token": "lln_x\ny" }),
+            json!({ "account_capacity": 0 }),
+            json!({ "sync_interval_secs": 0 }),
+            json!({ "sync_interval_secs": 90_000 }),
+            json!({ "pipeline": { "audio_subtitle": { "provider": "whatever" } } }),
+            json!({ "pipeline": { "audio_subtitle": { "chunk_secs": 0 } } }),
+            json!({ "pipeline": { "audio_subtitle": { "language": " " } } }),
+            // 启用却没填基地址 / 模型。
+            json!({ "pipeline": { "audio_subtitle": { "enabled": true } } }),
+            json!({ "pipeline": { "ai_analysis": {
+                "enabled": true, "base_url": "https://api.example.com/v1"
+            } } }),
+            json!({ "pipeline": { "ai_analysis": {
+                "enabled": true, "base_url": "https://api.example.com/v1", "model": "x",
+                "max_chat_tokens_per_session": 1
+            } } }),
+        ];
+        for body in rejected {
+            match runtime.update_settings(settings_patch(body.clone())).await {
+                Err(RuntimeError::Invalid(message)) => {
+                    assert!(!message.trim().is_empty(), "{body}");
+                }
+                Err(other) => panic!("{body}: expected Invalid, got {other:?}"),
+                Ok(_) => panic!("{body}: should have been rejected"),
+            }
+        }
+        // 任何一次失败都没有动到已保存的设置。
+        assert_eq!(runtime.settings(), before);
+        assert_eq!(
+            runtime.store.with(|store| store.settings()).unwrap(),
+            before
+        );
+
+        // 合法的：关着的时候允许基地址空着，回环明文地址也行。
+        runtime
+            .update_settings(settings_patch(json!({
+                "server_url": " http://127.0.0.1:9 ",
+                "pipeline": {
+                    "audio_subtitle": {
+                        "enabled": true, "base_url": "http://127.0.0.1:9000/v1", "model": "whisper-1"
+                    },
+                    "ai_analysis": { "enabled": false, "model": "" }
+                }
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.settings().server_url.as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+    }
+
+    /// 启动参数只是「种子」：控制台里保存过的设置优先，只补空着的字段。
+    #[tokio::test]
+    async fn startup_seeds_only_fill_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(
+            dir.path(),
+            RuntimeOptions {
+                server_url: Some("http://127.0.0.1:9".into()),
+                node_token: Some("lln_seedtoken_0001".into()),
+                rooms: vec![5, 6],
+                account_capacity: Some(3),
+                ..RuntimeOptions::default()
+            },
+        )
+        .await;
+        let settings = runtime.settings();
+        assert_eq!(settings.server_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(settings.node_token.expose(), Some("lln_seedtoken_0001"));
+        assert_eq!(settings.account_capacity, 3);
+        let rooms = rooms_by_id(&runtime);
+        assert_eq!(rooms.keys().copied().collect::<Vec<_>>(), vec![5, 6]);
+        assert!(rooms.values().all(|room| room.phase == phase::WAITING_SLOT));
+
+        // 用户在控制台里改过的设置，下次启动不能被启动参数冲掉。
+        runtime
+            .update_settings(settings_patch(json!({ "account_capacity": 7 })))
+            .await
+            .unwrap();
+        runtime
+            .update_room(5, patch(json!({ "enabled": false })))
+            .unwrap();
+        drop(runtime);
+
+        let runtime = start(
+            dir.path(),
+            RuntimeOptions {
+                server_url: Some("http://127.0.0.1:19".into()),
+                node_token: Some("lln_other_token".into()),
+                rooms: vec![5, 6, 8],
+                account_capacity: Some(9),
+                ..RuntimeOptions::default()
+            },
+        )
+        .await;
+        let settings = runtime.settings();
+        // `--account-capacity` 是显式覆盖；其它只补空位。
+        assert_eq!(settings.account_capacity, 9);
+        assert_eq!(settings.server_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(settings.node_token.expose(), Some("lln_seedtoken_0001"));
+        let rooms = rooms_by_id(&runtime);
+        let enabled: Vec<(u64, bool)> =
+            rooms.iter().map(|(id, room)| (*id, room.enabled)).collect();
+        assert_eq!(enabled, vec![(5, false), (6, true), (8, true)]);
+    }
+
+    #[tokio::test]
+    async fn hub_default_rooms_are_merged_and_stay_deleted_once_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        // 用户自己加的房间：中心站后来也下发了同一个，不能动用户的设置。
+        let mine = runtime.add_room("30", None).await.unwrap().room_id;
+        runtime
+            .update_room(mine, patch(json!({ "remark": "我的备注" })))
+            .unwrap();
+
+        let merged = runtime
+            .apply_default_rooms(&[
+                default_room(21, true, Some("主房间")),
+                default_room(22, true, None),
+                default_room(30, false, Some("中心站的备注")),
+            ])
+            .unwrap();
+        assert_eq!(merged, 2);
+        let rooms = rooms_by_id(&runtime);
+        assert_eq!(rooms[&21].source, room_source::HUB);
+        assert_eq!(rooms[&21].remark.as_deref(), Some("主房间"));
+        assert_eq!(rooms[&21].phase, phase::WAITING_SLOT);
+        assert_eq!(rooms[&22].remark, None);
+        assert_eq!(rooms[&30].source, room_source::LOCAL);
+        assert!(rooms[&30].enabled);
+        assert_eq!(rooms[&30].remark.as_deref(), Some("我的备注"));
+
+        // 再同步：中心站停用的房间跟着停用，备注也以中心站为准。
+        runtime
+            .apply_default_rooms(&[default_room(21, false, None), default_room(22, true, None)])
+            .unwrap();
+        let room = runtime.room_view(21).unwrap();
+        assert_eq!(room.phase, phase::PAUSED);
+        assert_eq!(room.remark, None);
+
+        // 删掉中心站下发的房间：之后的同步不再把它加回来。
+        runtime.remove_room(21).unwrap();
+        runtime
+            .apply_default_rooms(&[default_room(21, true, None), default_room(22, true, None)])
+            .unwrap();
+        assert!(runtime
+            .store
+            .with(|store| store.managed_room(21))
+            .unwrap()
+            .is_none());
+        // 手动加回来之后，就按用户的意思留着。
+        runtime.add_room("21", None).await.unwrap();
+        runtime
+            .apply_default_rooms(&[default_room(21, false, None)])
+            .unwrap();
+        let room = runtime.room_view(21).unwrap();
+        assert!(room.enabled);
+        assert_eq!(room.source, room_source::LOCAL);
+    }
+
+    #[tokio::test]
+    async fn hub_operations_explain_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        let outcome = runtime.test_hub().await.unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("尚未配置中心站地址"));
+        let outcome = runtime.sync_default_rooms().await.unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("尚未配置中心站地址"));
+        assert!(is_invalid(runtime.flush_now().await));
+
+        // 配了地址但没配令牌：拉不了默认房间。
+        runtime
+            .update_settings(settings_patch(
+                json!({ "server_url": "http://127.0.0.1:9" }),
+            ))
+            .await
+            .unwrap();
+        let outcome = runtime.sync_default_rooms().await.unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("节点令牌"));
+        let view = runtime.hub_status_view().unwrap();
+        assert_eq!(view.mode, "server");
+        assert_eq!(view.server_url.as_deref(), Some("http://127.0.0.1:9"));
+        assert_eq!(view.socket_path, None);
+        assert!(!view.token_configured);
+        assert_eq!(view.token_masked, None);
+        assert_eq!(view.default_rooms_count, 0);
+    }
+
+    #[tokio::test]
+    async fn cookie_accounts_are_validated_before_any_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        // 空的、缺字段的 Cookie 直接拒绝，不联网。
+        let error = runtime.add_cookie_account("   ").await.unwrap_err();
+        assert!(
+            matches!(&error, RuntimeError::Invalid(message) if message.contains("不能为空")),
+            "{error:?}"
+        );
+        let error = runtime
+            .add_cookie_account("SESSDATA=abc")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RuntimeError::Invalid(message) if message.contains("bili_jct")),
+            "{error:?}"
+        );
+        let error = runtime
+            .add_cookie_account("bili_jct=abc")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, RuntimeError::Invalid(message) if message.contains("SESSDATA")),
+            "{error:?}"
+        );
+        assert!(runtime.accounts_view().unwrap().accounts.is_empty());
+        assert!(is_not_found(runtime.remove_account(1)));
+        assert!(matches!(
+            runtime.recheck_account(1).await,
+            Err(RuntimeError::NotFound(_))
+        ));
+        assert!(runtime.poll_qr_login("nope").is_none());
+    }
+
+    #[test]
+    fn cookie_imports_register_known_accounts_and_queue_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedStore::open(dir.path()).unwrap();
+        let cookie_file = dir.path().join("cookies").join("a.txt");
+        let mut pending = Vec::new();
+
+        // 空文件是错误，但不会打断启动。
+        assert!(import_cookie_text(
+            &store,
+            "  \n",
+            &cookie_file,
+            account_source::CONFIG,
+            &mut pending
+        )
+        .is_err());
+        assert!(pending.is_empty());
+
+        // 带 DedeUserID 的：不用联网就能登记，状态是「待校验」。
+        import_cookie_text(
+            &store,
+            "SESSDATA=abc%2Cdef; bili_jct=1234; DedeUserID=12345; DedeUserID__ckMd5=x",
+            &cookie_file,
+            account_source::CONFIG,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(pending.is_empty());
+        let account = store
+            .with(|store| store.managed_account(12345))
+            .unwrap()
+            .expect("account is registered");
+        assert_eq!(account.status, AccountStatus::Unverified);
+        assert_eq!(account.source, account_source::CONFIG);
+        assert_eq!(account.cookie_file, cookie_file);
+        assert_eq!(account.username, "");
+
+        // 没写 uid 的：留给联网校验。
+        import_cookie_text(
+            &store,
+            "SESSDATA=abc; bili_jct=def",
+            &cookie_file,
+            account_source::DISCOVERED,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].cookie_file, cookie_file);
+        assert_eq!(pending[0].source, account_source::DISCOVERED);
+
+        // 已登记的账号不会被换个来源再登记一遍。
+        import_cookie_text(
+            &store,
+            "SESSDATA=zzz; bili_jct=yyy; DedeUserID=12345",
+            &cookie_file,
+            account_source::DISCOVERED,
+            &mut pending,
+        )
+        .unwrap();
+        let account = store
+            .with(|store| store.managed_account(12345))
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.source, account_source::CONFIG);
+
+        // 用户删过的账号不再自动加回来。
+        store
+            .with(|store| {
+                store.delete_managed_account(12345)?;
+                store.tombstone_account(12345)
+            })
+            .unwrap();
+        import_cookie_text(
+            &store,
+            "SESSDATA=abc; bili_jct=def; DedeUserID=12345",
+            &cookie_file,
+            account_source::CONFIG,
+            &mut pending,
+        )
+        .unwrap();
+        assert!(store
+            .with(|store| store.managed_account(12345))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn existing_cookie_files_in_the_state_directory_are_discovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedStore::open(dir.path()).unwrap();
+        fs::create_dir_all(dir.path().join("cookies")).unwrap();
+        fs::write(
+            dir.path().join("cookies").join("uid-1.txt"),
+            "SESSDATA=a; bili_jct=b; DedeUserID=1",
+        )
+        .unwrap();
+        // 不是 Cookie 的文件不碰。
+        fs::write(dir.path().join("cookies").join("notes.md"), "not a cookie").unwrap();
+        fs::write(
+            dir.path().join("cookies").join("old.txt"),
+            "SESSDATA=a; bili_jct=b",
+        )
+        .unwrap();
+        // 旧版 `login --out` 留下的文件。
+        fs::write(
+            dir.path().join("bili-cookie.txt"),
+            "SESSDATA=c; bili_jct=d; DedeUserID=2",
+        )
+        .unwrap();
+
+        let mut pending = Vec::new();
+        discover_cookie_files(&store, dir.path(), &mut pending).unwrap();
+        // 只有没写 uid 的那个要联网校验。
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].cookie_file,
+            dir.path().join("cookies").join("old.txt")
+        );
+        for uid in [1, 2] {
+            let account = store
+                .with(|store| store.managed_account(uid))
+                .unwrap()
+                .unwrap();
+            assert_eq!(account.status, AccountStatus::Unverified);
+            assert_eq!(account.source, account_source::DISCOVERED);
+        }
+    }
+}

@@ -82,13 +82,31 @@ pub enum Phase {
     Stopped,
 }
 
+/// 录制状态快照，供 `status` 命令与 Web 控制台展示。
 #[derive(Serialize)]
-struct CaptureStatus {
-    room_id: String,
-    phase: Phase,
-    last_heartbeat_ms: Option<i64>,
-    last_error: Option<String>,
-    next_retry_at_ms: Option<i64>,
+pub struct CaptureStatus {
+    pub room_id: String,
+    pub phase: Phase,
+    pub last_heartbeat_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub next_retry_at_ms: Option<i64>,
+}
+
+/// 不经过 [`Capture`] 实例，直接写入某个房间的采集状态。
+///
+/// 运行时启停房间时用：任务被停掉后不会有 `Capture` 替它收尾，
+/// 这里把状态落成 `stopped`，控制台才不会一直显示「已连接」。
+pub fn save_status(store: &Store, room_id: u64, phase: Phase, error: Option<String>) -> Result<()> {
+    store.save_capture_status(
+        &room_id.to_string(),
+        &CaptureStatus {
+            room_id: room_id.to_string(),
+            phase,
+            last_heartbeat_ms: None,
+            last_error: error,
+            next_retry_at_ms: None,
+        },
+    )
 }
 
 impl Capture {
@@ -240,7 +258,10 @@ impl Capture {
                 if changed && !title.is_empty() {
                     summary.room_changes.push(RoomChange {
                         title: title.to_string(),
-                        area: data.get("area_name").and_then(Value::as_str).map(str::to_string),
+                        area: data
+                            .get("area_name")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         parent_area: data
                             .get("parent_area_name")
                             .and_then(Value::as_str)
@@ -342,8 +363,9 @@ impl Capture {
                     let mut parsed = events(&room.room_id, &cmd);
                     danmaku_kit::time::borrow_time(&mut parsed, self.last_server_ts);
                     for timed in parsed {
-                        let event_ts_ms = kit_timeline::secs_to_millis(timed.event.timestamp as i64)
-                            .unwrap_or(room.live_start_ms.unwrap_or_default());
+                        let event_ts_ms =
+                            kit_timeline::secs_to_millis(timed.event.timestamp as i64)
+                                .unwrap_or(room.live_start_ms.unwrap_or_default());
                         if timed.source == danmaku_kit::time::TimeSource::Server {
                             self.last_server_ts = Some(timed.event.timestamp as i64);
                         }
@@ -600,7 +622,7 @@ mod tests {
     fn heartbeats_do_not_produce_archive_items() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut capture = Capture::new(Store::open(dir.path())?);
-        replay(&mut capture, &Path::new("tests/fixtures/room.jsonl"))?;
+        replay(&mut capture, Path::new("tests/fixtures/room.jsonl"))?;
         let db = rusqlite::Connection::open(dir.path().join("archive.sqlite3"))?;
         let items: Vec<String> = db
             .prepare("SELECT item FROM observations ORDER BY id")?

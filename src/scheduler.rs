@@ -31,7 +31,7 @@ use std::time::Duration;
 pub const DEFAULT_ACCOUNT_CAPACITY: usize = 3;
 
 /// 一个 B 站账号。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     /// 账号 uid（登录后由 nav 接口确认，这里的值仅用于日志与配置校验）
     pub uid: u64,
@@ -44,7 +44,11 @@ impl Account {
         let raw = std::fs::read_to_string(&self.cookie_file)
             .with_context(|| format!("读取 Cookie 文件失败：{}", self.cookie_file.display()))?;
         let raw = raw.trim().to_string();
-        ensure!(!raw.is_empty(), "Cookie 文件为空：{}", self.cookie_file.display());
+        ensure!(
+            !raw.is_empty(),
+            "Cookie 文件为空：{}",
+            self.cookie_file.display()
+        );
         Ok(raw)
     }
 }
@@ -75,7 +79,9 @@ pub enum Health {
         reason: String,
     },
     /// Cookie 失效，只能人工重新登录。
-    Dead { reason: String },
+    Dead {
+        reason: String,
+    },
 }
 
 impl Scheduler {
@@ -131,7 +137,11 @@ impl Scheduler {
         self.is_healthy_now(uid) && self.load.get(&uid).map_or(0, Vec::len) <= self.capacity
     }
 
-    fn unassign(&mut self, room: u64) {
+    /// 解除某个房间的绑定（不动账号健康状态）。
+    ///
+    /// 房间任务被停掉、房间被删除或禁用时调用：绑定表必须和「实际在跑的任务」
+    /// 一致，否则槽位会被一个已经不存在的任务一直占着。
+    pub fn unassign(&mut self, room: u64) {
         if let Some(uid) = self.assignments.remove(&room) {
             if let Some(rooms) = self.load.get_mut(&uid) {
                 rooms.retain(|r| *r != room);
@@ -143,7 +153,12 @@ impl Scheduler {
     ///
     /// `retry_after` 为 `Some(时长)` 表示临时风控（冷却后自动恢复），
     /// `None` 表示 Cookie 已失效（只能人工重新登录）。
-    pub fn mark_unhealthy(&mut self, uid: u64, reason: String, retry_after: Option<Duration>) -> Vec<u64> {
+    pub fn mark_unhealthy(
+        &mut self,
+        uid: u64,
+        reason: String,
+        retry_after: Option<Duration>,
+    ) -> Vec<u64> {
         let health = match retry_after {
             Some(after) => Health::Cooling {
                 until: std::time::Instant::now() + after,
@@ -152,11 +167,22 @@ impl Scheduler {
             None => Health::Dead { reason },
         };
         self.health.insert(uid, health);
-        let orphans = self.load.get_mut(&uid).map(std::mem::take).unwrap_or_default();
+        let orphans = self
+            .load
+            .get_mut(&uid)
+            .map(std::mem::take)
+            .unwrap_or_default();
         for room in &orphans {
             self.assignments.remove(room);
         }
         orphans
+    }
+
+    /// 把账号恢复为健康（重新登录成功、或冷却期已过）。
+    pub fn mark_healthy(&mut self, uid: u64) {
+        if self.health.contains_key(&uid) {
+            self.health.insert(uid, Health::Healthy);
+        }
     }
 
     /// 某个账号当前状态（供日志与状态查询）。
@@ -169,8 +195,85 @@ impl Scheduler {
         self.load.get(&uid).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// 房间当前绑定在哪个账号上。
+    pub fn assignment_of(&self, room: u64) -> Option<u64> {
+        self.assignments.get(&room).copied()
+    }
+
+    // ------------------------------------------------------------------
+    // 只读快照与热更新：供常驻运行时在不重启的情况下调整账号与容量
+    // ------------------------------------------------------------------
+
+    /// 每个账号的容量上限。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// 调整容量（至少为 1）。
+    ///
+    /// 调小不会踢掉已经在录的房间——它们绑定不动，只是不再接新房间；
+    /// 调大后下一次 `assign` 就能把等待队列里的房间分出去。
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+    }
+
+    /// 注册一个新账号（例如控制台里刚扫码登录成功）。
+    ///
+    /// 已经存在时不做任何事：不会重置它的健康状态，也不会动它名下的房间。
+    pub fn add_account(&mut self, uid: u64) {
+        self.load.entry(uid).or_default();
+        self.health.entry(uid).or_insert(Health::Healthy);
+    }
+
+    /// 移除账号，返回它名下需要迁走的房间。
+    ///
+    /// 与 [`Self::mark_unhealthy`] 不同，这个账号之后不再参与分配（容量也一并收回）。
+    pub fn remove_account(&mut self, uid: u64) -> Vec<u64> {
+        let orphans = self.load.remove(&uid).unwrap_or_default();
+        for room in &orphans {
+            self.assignments.remove(room);
+        }
+        self.health.remove(&uid);
+        orphans
+    }
+
+    /// 所有账号的健康状态快照（按 uid 升序）。
+    pub fn health_snapshot(&self) -> BTreeMap<u64, Health> {
+        self.health
+            .iter()
+            .map(|(uid, health)| (*uid, health.clone()))
+            .collect()
+    }
+
+    /// 所有房间 → 账号的绑定快照（按房间号升序）。
+    pub fn assignments_snapshot(&self) -> BTreeMap<u64, u64> {
+        self.assignments
+            .iter()
+            .map(|(room, uid)| (*room, *uid))
+            .collect()
+    }
+
+    /// 把房间重新绑回指定账号。
+    ///
+    /// 用于调度器重建后恢复原有绑定（房间尽量固定在一个账号上，避免频繁换号
+    /// 触发风控）。只有该账号存在、当前可用且还有空位时才成功，返回是否绑定上了。
+    pub fn restore_assignment(&mut self, room: u64, uid: u64) -> bool {
+        if !self.is_healthy_now(uid) {
+            return false;
+        }
+        // 房间本来就挂在这个账号上时，重绑不会增加它的负载。
+        let already_here = self.assignment_of(room) == Some(uid);
+        let load = self.load.get(&uid).map_or(0, Vec::len);
+        if !already_here && load >= self.capacity {
+            return false;
+        }
+        self.unassign(room);
+        self.assignments.insert(room, uid);
+        self.load.entry(uid).or_default().push(room);
+        true
+    }
+
     /// 未分配的房间（所有账号都满或失效时会出现）。
-    #[cfg(test)]
     pub fn unassigned(&self, rooms: &[u64]) -> Vec<u64> {
         rooms
             .iter()
@@ -178,6 +281,14 @@ impl Scheduler {
             .filter(|room| !self.assignments.contains_key(room))
             .collect()
     }
+}
+
+/// `--config` 配置文件的内容。`capacity` 为文件里写的单账号容量，没写就是 `None`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigFile {
+    pub capacity: Option<usize>,
+    pub accounts: Vec<Account>,
+    pub rooms: Vec<u64>,
 }
 
 /// 从配置文件加载房间与账号清单。
@@ -201,14 +312,23 @@ pub fn load_config(path: &Path) -> Result<(Vec<Account>, Vec<u64>, usize)> {
     parse_config(&text, path.parent().unwrap_or_else(|| Path::new(".")))
 }
 
-fn parse_config(text: &str, base: &Path) -> Result<(Vec<Account>, Vec<u64>, usize)> {
+/// 宽松地读取配置文件：账号与房间都允许缺省，由调用方决定要不要报错。
+///
+/// `capture --config` 要求两边都齐全（见 [`load_config`]）；`serve --config` 只是
+/// 导入，只有房间、没有账号的配置文件也应当能用——账号可以稍后在控制台里加。
+pub fn read_config(path: &Path) -> Result<ConfigFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("读取配置失败：{}", path.display()))?;
+    parse_config_file(&text, path.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+fn parse_config_file(text: &str, base: &Path) -> Result<ConfigFile> {
     let value: toml::Value = toml::from_str(text).context("配置不是合法 TOML")?;
 
     let capacity = value
         .get("account_capacity")
         .and_then(toml::Value::as_integer)
-        .map(|v| v.max(1) as usize)
-        .unwrap_or(DEFAULT_ACCOUNT_CAPACITY);
+        .map(|v| v.max(1) as usize);
 
     let mut accounts = Vec::new();
     if let Some(items) = value.get("accounts").and_then(toml::Value::as_array) {
@@ -242,11 +362,24 @@ fn parse_config(text: &str, base: &Path) -> Result<(Vec<Account>, Vec<u64>, usiz
         }
     }
 
-    ensure!(!accounts.is_empty(), "配置里至少要有一个账号");
-    ensure!(!rooms.is_empty(), "配置里至少要有一个房间");
     rooms.sort_unstable();
     rooms.dedup();
-    Ok((accounts, rooms, capacity))
+    Ok(ConfigFile {
+        capacity,
+        accounts,
+        rooms,
+    })
+}
+
+fn parse_config(text: &str, base: &Path) -> Result<(Vec<Account>, Vec<u64>, usize)> {
+    let config = parse_config_file(text, base)?;
+    ensure!(!config.accounts.is_empty(), "配置里至少要有一个账号");
+    ensure!(!config.rooms.is_empty(), "配置里至少要有一个房间");
+    Ok((
+        config.accounts,
+        config.rooms,
+        config.capacity.unwrap_or(DEFAULT_ACCOUNT_CAPACITY),
+    ))
 }
 
 #[cfg(test)]
@@ -369,5 +502,142 @@ uid = 1
 cookie_file = "a.txt"
 "#;
         assert!(parse_config(no_rooms, Path::new(".")).is_err());
+    }
+
+    /// `serve --config` 只是导入：只有房间的配置也合法。
+    #[test]
+    fn read_config_tolerates_missing_sections() {
+        let rooms_only = parse_config_file(
+            r#"
+account_capacity = 0
+[[rooms]]
+room_id = 300
+[[rooms]]
+room_id = 100
+"#,
+            Path::new("/base"),
+        )
+        .unwrap();
+        assert_eq!(rooms_only.capacity, Some(1));
+        assert!(rooms_only.accounts.is_empty());
+        assert_eq!(rooms_only.rooms, vec![100, 300]);
+
+        let empty = parse_config_file("", Path::new(".")).unwrap();
+        assert_eq!(empty, ConfigFile::default());
+    }
+
+    #[test]
+    fn capacity_can_change_at_runtime_without_kicking_rooms() {
+        let acc = accounts(&[1]);
+        let mut s = Scheduler::new(&acc, 2);
+        assert_eq!(s.capacity(), 2);
+        assert_eq!(s.assign(100), Some(1));
+        assert_eq!(s.assign(101), Some(1));
+        // 调小：已绑定的房间不动，只是不再接新房间。
+        s.set_capacity(1);
+        assert_eq!(s.capacity(), 1);
+        assert_eq!(s.rooms_of(1), &[100, 101]);
+        assert_eq!(s.assign(102), None);
+        // 调大：等待的房间立刻能分出去。
+        s.set_capacity(3);
+        assert_eq!(s.assign(102), Some(1));
+        // 容量 0 会被抬到 1，避免所有房间都分不出去。
+        s.set_capacity(0);
+        assert_eq!(s.capacity(), 1);
+    }
+
+    #[test]
+    fn accounts_can_be_added_and_removed_at_runtime() {
+        let acc = accounts(&[1]);
+        let mut s = Scheduler::new(&acc, 1);
+        assert_eq!(s.assign(100), Some(1));
+        assert_eq!(s.assign(101), None);
+
+        // 新账号加入：等待的房间分过去。
+        s.add_account(2);
+        assert_eq!(s.assign(101), Some(2));
+        // 重复添加不重置健康状态与绑定。
+        s.mark_unhealthy(2, "风控".into(), None);
+        s.add_account(2);
+        assert_eq!(s.assign(102), None);
+        assert!(s.rooms_of(2).is_empty());
+
+        // 移除账号 1：交出它的房间，容量一并收回。
+        assert_eq!(s.remove_account(1), vec![100]);
+        assert_eq!(s.health(1), None);
+        assert_eq!(s.assignments_snapshot().get(&100), None);
+        // 移除不存在的账号不报错。
+        assert!(s.remove_account(9).is_empty());
+    }
+
+    #[test]
+    fn mark_healthy_only_touches_known_accounts() {
+        let acc = accounts(&[1, 2]);
+        let mut s = Scheduler::new(&acc, 1);
+        s.mark_unhealthy(1, "过期".into(), None);
+        assert!(matches!(s.health(1), Some(Health::Dead { .. })));
+        s.mark_healthy(1);
+        assert_eq!(s.health(1), Some(&Health::Healthy));
+        // 不存在的账号不会被凭空创建。
+        s.mark_healthy(7);
+        assert_eq!(s.health(7), None);
+        assert_eq!(s.health_snapshot().len(), 2);
+    }
+
+    #[test]
+    fn snapshots_are_sorted_and_independent_of_internal_maps() {
+        let acc = accounts(&[2, 1]);
+        let mut s = Scheduler::new(&acc, 5);
+        // 平局取 uid 最小的：300 给 1；之后 2 负载更轻，100 给 2。
+        s.assign(300);
+        s.assign(100);
+        assert_eq!(
+            s.health_snapshot().keys().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            s.assignments_snapshot().into_iter().collect::<Vec<_>>(),
+            vec![(100, 2), (300, 1)]
+        );
+        assert_eq!(s.assignment_of(100), Some(2));
+        assert_eq!(s.assignment_of(999), None);
+    }
+
+    #[test]
+    fn restore_assignment_rebinds_only_when_the_account_can_take_it() {
+        let acc = accounts(&[1, 2]);
+        let mut s = Scheduler::new(&acc, 1);
+        assert!(s.restore_assignment(100, 2));
+        assert_eq!(s.assignments_snapshot().get(&100), Some(&2));
+        // 对同一房间重复恢复是幂等的。
+        assert!(s.restore_assignment(100, 2));
+        assert_eq!(s.rooms_of(2), &[100]);
+
+        // 账号 2 已满：另一个房间不能硬塞进去。
+        assert!(!s.restore_assignment(101, 2));
+        assert_eq!(s.assignment_of(101), None);
+        // 账号已失效：不能恢复。
+        s.mark_unhealthy(1, "过期".into(), None);
+        assert!(!s.restore_assignment(101, 1));
+        // 不存在的账号：不能恢复。
+        assert!(!s.restore_assignment(101, 9));
+        // 换绑：房间从原账号名下移走，不会两边各占一份。
+        assert!(s.restore_assignment(100, 2));
+        assert!(s.rooms_of(1).is_empty());
+    }
+
+    #[test]
+    fn unassign_frees_the_slot_without_touching_health() {
+        let acc = accounts(&[1]);
+        let mut s = Scheduler::new(&acc, 1);
+        assert_eq!(s.assign(100), Some(1));
+        s.unassign(100);
+        assert!(s.rooms_of(1).is_empty());
+        assert_eq!(s.assignment_of(100), None);
+        assert_eq!(s.health(1), Some(&Health::Healthy));
+        // 槽位腾出来了，下一个房间能分到同一个账号。
+        assert_eq!(s.assign(101), Some(1));
+        // 解绑一个从未分配的房间不报错。
+        s.unassign(555);
     }
 }

@@ -2,12 +2,16 @@
 name = "liveloom-recorder"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.90"
 description = "LiveLoom Recorder：B 站直播文本采集节点"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/sfqy211/LiveLoom-Recorder"
 homepage = "https://github.com/sfqy211/LiveLoom-Recorder#readme"
 readme = "README.md"
+
+[lib]
+name = "liveloom_recorder"
+path = "src/lib.rs"
 
 [[bin]]
 name = "liveloom-recorder"
@@ -15,6 +19,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = [
+    "http1", "json", "query", "tokio", "matched-path", "original-uri",
+] }
+base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 danmaku-kit = { version = "=0.2.1", features = ["bili-api"] }
@@ -22,15 +30,31 @@ futures-util = "0.3"
 image = "0.25"
 liveloom-contract = "=0.1.4"
 md-5 = "0.10"
+mime_guess = "2"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-log = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+# 只有 Windows 构建才有系统托盘。tray-icon / muda 在 Linux 上依赖 GTK、libxdo、
+# libappindicator，容器镜像里既装不上也用不着，所以整组放进目标专属依赖，
+# Docker 构建永远不会把它们拉进依赖图。
+[target.'cfg(windows)'.dependencies]
+open = "5"
+tray-icon = { version = "0.25", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

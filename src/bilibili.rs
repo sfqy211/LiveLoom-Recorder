@@ -1,14 +1,18 @@
 use crate::capture::{number, Capture, Phase, Room};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::Utc;
 use danmaku_kit::bili::api::BiliApiClient;
 use danmaku_kit::bili::credential::BiliCredential;
 use danmaku_kit::protocol::{auth_packet, heartbeat_packet};
 use danmaku_kit::timeline::to_unix_millis;
 use futures_util::{SinkExt, StreamExt};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+/// 请求 B 站接口与建立连接时使用的 User-Agent。
+pub const USER_AGENT: &str = "Mozilla/5.0 LiveLoom-Recorder/0.1";
 
 /// 录制用的登录态。
 ///
@@ -21,6 +25,8 @@ pub struct Session {
     pub credential: BiliCredential,
     /// 登录账号的 uid，作为 WebSocket 鉴权参数
     pub uid: u64,
+    /// 登录账号的昵称，只用于控制台展示。
+    pub username: String,
 }
 
 impl Session {
@@ -34,11 +40,8 @@ impl Session {
             .map_err(|reason| anyhow!("B 站 Cookie 不完整：{reason}"))?;
         // 客户端由内核创建：Recorder 用 reqwest 0.12、内核用 0.13，
         // 自己造 Client 会因类型不同直接编译失败。
-        let api = BiliApiClient::with_defaults(
-            Some(credential.clone()),
-            "Mozilla/5.0 LiveLoom-Recorder/0.1",
-        )
-        .map_err(|error| anyhow!("{error}"))?;
+        let api = BiliApiClient::with_defaults(Some(credential.clone()), USER_AGENT)
+            .map_err(|error| anyhow!("{error}"))?;
         let status = api
             .verify_login_status()
             .await
@@ -51,12 +54,44 @@ impl Session {
             api,
             credential,
             uid: account.uid,
+            username: account.username,
         })
     }
 }
 
+/// 从文件读出 Cookie 并整理成可直接建会话的凭据。
+///
+/// 校验与 `capture` 启动时一致：字段必须齐全；缺 buvid 时补一个。
+pub fn credential_from_file(path: &Path) -> Result<BiliCredential> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("读取 Cookie 文件失败：{}", path.display()))?;
+    let raw = raw.trim();
+    ensure!(!raw.is_empty(), "Cookie 文件为空：{}", path.display());
+    let mut credential = BiliCredential::from_cookie_str(raw);
+    credential
+        .validate_for_send()
+        .map_err(|reason| anyhow!("Cookie 不完整：{reason}"))?;
+    danmaku_kit::bili::buvid::ensure_buvid(&mut credential);
+    Ok(credential)
+}
+
+/// 从一段 Cookie 原文里读出它自称的账号 uid（`DedeUserID`）。
+///
+/// 只是「自称」：真正的 uid 以登录态校验（nav 接口）为准。这里的值用来给
+/// 还没校验的账号先占一个位置。
+pub fn claimed_uid(raw: &str) -> Option<u64> {
+    BiliCredential::from_cookie_str(raw)
+        .dede_user_id
+        .as_deref()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|uid| *uid > 0)
+}
+
 /// 取房间元信息。开播锚点来自 B 站 `live_time`，场次 ID 由它决定。
-async fn room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
+///
+/// 返回 `(房间信息, 是否未开播)`。常驻运行时在用户添加房间时也用它来补全
+/// 主播昵称、标题、封面等展示信息。
+pub async fn probe_room(api: &BiliApiClient, requested: u64) -> Result<(Room, bool)> {
     let info = api
         .get_room_info(requested)
         .await
@@ -182,8 +217,146 @@ pub fn account_failure(error: &anyhow::Error) -> Option<AccountFailure> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// 登录二维码
+// ---------------------------------------------------------------------------
+
+/// 把登录二维码渲染成 PNG；`module_px` 是每个方块边长（像素）。
+///
+/// 终端里的二维码不方便用手机扫，所以 `login` 命令会把它存成图片，
+/// Web 控制台则把它编码成 data URL 直接显示。
+pub fn qr_png(content: &str, module_px: u32) -> Result<Vec<u8>> {
+    let code = qrcode::QrCode::new(content.as_bytes())
+        .map_err(|error| anyhow!("生成二维码失败：{error}"))?;
+    let image = code
+        .render::<image::Luma<u8>>()
+        .quiet_zone(true)
+        .module_dimensions(module_px, module_px)
+        .build();
+    let (width, height) = (image.width(), image.height());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::write_buffer_with_format(
+        &mut png,
+        &image.into_raw(),
+        width,
+        height,
+        image::ExtendedColorType::L8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|error| anyhow!("编码二维码图片失败：{error}"))?;
+    Ok(png.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// 房间输入解析
+// ---------------------------------------------------------------------------
+
+/// 用户在控制台里输入的「房间」：可能只是一个房间号，也可能是分享链接。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomInput {
+    /// 已经能确定房间号：纯数字，或路径里带房间号的 B 站直播间链接。
+    Id(u64),
+    /// `b23.tv` 短链接：房间号藏在跳转目标里，要联网才能解析。
+    ShortLink(reqwest::Url),
+}
+
+/// 不联网地解析房间输入。
+///
+/// 支持 `527206`、`https://live.bilibili.com/527206`、
+/// `https://live.bilibili.com/h5/527206?share_source=…` 与 `https://b23.tv/xxxx`。
+pub fn classify_room_input(input: &str) -> Result<RoomInput> {
+    let text = input.trim();
+    ensure!(!text.is_empty(), "房间不能为空");
+    if text.chars().all(|character| character.is_ascii_digit()) {
+        return parse_room_id(text).map(RoomInput::Id);
+    }
+    let candidate = if text.contains("://") {
+        text.to_string()
+    } else {
+        // 少写了协议的 `live.bilibili.com/527206` 也接受。
+        format!("https://{text}")
+    };
+    let url = reqwest::Url::parse(&candidate).map_err(|_| anyhow!("无法识别的房间：{text}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("无法识别的房间链接：{text}（链接必须以 http:// 或 https:// 开头）");
+    }
+    match url.host_str() {
+        Some("b23.tv") => Ok(RoomInput::ShortLink(url)),
+        Some("live.bilibili.com" | "m.bilibili.com") => {
+            let id =
+                extract_room_id(url.path()).with_context(|| format!("链接里没有房间号：{text}"))?;
+            Ok(RoomInput::Id(id))
+        }
+        _ => bail!(
+            "无法识别的房间链接：{text}（支持房间号、live.bilibili.com 链接与 b23.tv 短链接）"
+        ),
+    }
+}
+
+/// 解析房间输入；遇到 `b23.tv` 短链接时联网跟随跳转。
+pub async fn resolve_room_input(input: &str) -> Result<u64> {
+    match classify_room_input(input)? {
+        RoomInput::Id(id) => Ok(id),
+        RoomInput::ShortLink(url) => resolve_short_link(url).await,
+    }
+}
+
+/// 短链接最多跟几跳、最多等多久。
+const SHORT_LINK_HOPS: usize = 5;
+const SHORT_LINK_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn resolve_short_link(url: reqwest::Url) -> Result<u64> {
+    // 短链接靠 302 指向真正的直播间，所以这里必须跟随跳转（平时的客户端
+    // 一律不跟随，免得把 Cookie 带到别的域名去；这个请求不带任何凭据）。
+    let client = reqwest::Client::builder()
+        .timeout(SHORT_LINK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(SHORT_LINK_HOPS))
+        .user_agent(USER_AGENT)
+        .build()?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| anyhow!("解析短链接失败：{}", error.without_url()))?;
+    let final_url = response.url().clone();
+    if let Some(id) = extract_room_id(final_url.path()) {
+        return Ok(id);
+    }
+    // 没跳转到直播间：有的短链接直接返回一个网页，房间号写在正文里。
+    let body = response.text().await.unwrap_or_default();
+    extract_room_id(&body).with_context(|| format!("短链接不是直播间：{final_url}"))
+}
+
+fn parse_room_id(text: &str) -> Result<u64> {
+    let id: u64 = text
+        .parse()
+        .map_err(|_| anyhow!("房间号超出范围：{text}"))?;
+    ensure!(id > 0, "房间号必须是正整数");
+    Ok(id)
+}
+
+/// 从一段路径或网页正文里找出房间号：第一个出现在 `bilibili.com/` 之后的数字串，
+/// 没有域名前缀时就是路径里第一段纯数字（跳过移动端的 `h5` 前缀）。
+fn extract_room_id(text: &str) -> Option<u64> {
+    const HOST: &str = "bilibili.com/";
+    let digits = |rest: &str| -> Option<u64> {
+        let end = rest
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok().filter(|id| *id > 0)
+    };
+    if let Some(position) = text.find(HOST) {
+        let rest = &text[position + HOST.len()..];
+        let rest = rest.strip_prefix("h5/").unwrap_or(rest);
+        return digits(rest);
+    }
+    text.split('/')
+        .filter(|segment| !segment.is_empty() && *segment != "h5")
+        .find_map(digits)
+}
+
 pub async fn session(login: &Session, capture: &mut Capture, requested: u64) -> Result<()> {
-    let (metadata, offline) = room(&login.api, requested).await?;
+    let (metadata, offline) = probe_room(&login.api, requested).await?;
     let id: u64 = metadata.room_id.parse()?;
     capture.room(metadata, offline)?;
     if offline {
@@ -256,5 +429,85 @@ mod tests {
     fn network_errors_are_not_account_failures() {
         let error = anyhow!("WebSocket authentication or heartbeat timeout");
         assert_eq!(account_failure(&error), None);
+    }
+
+    /// 控制台里既可以直接填房间号，也可以粘贴分享链接。
+    #[test]
+    fn room_inputs_accept_ids_and_links_without_the_network() {
+        use RoomInput::{Id, ShortLink};
+        assert_eq!(classify_room_input("527206").unwrap(), Id(527206));
+        assert_eq!(classify_room_input("  527206 \n").unwrap(), Id(527206));
+        assert_eq!(
+            classify_room_input("https://live.bilibili.com/527206").unwrap(),
+            Id(527206)
+        );
+        assert_eq!(
+            classify_room_input("live.bilibili.com/527206").unwrap(),
+            Id(527206)
+        );
+        // 带路径前缀与查询串的分享链接。
+        assert_eq!(
+            classify_room_input("https://live.bilibili.com/h5/527206?share_source=copy_link")
+                .unwrap(),
+            Id(527206)
+        );
+        // 短链接需要联网，这里只做分类。
+        let short = classify_room_input("https://b23.tv/AbCd123").unwrap();
+        assert!(matches!(&short, ShortLink(url) if url.host_str() == Some("b23.tv")));
+    }
+
+    #[test]
+    fn room_inputs_reject_unusable_values() {
+        for input in ["", "   ", "abc", "0", "12a", "-5"] {
+            assert!(classify_room_input(input).is_err(), "{input:?} 应被拒绝");
+        }
+        // 与直播间无关的链接。
+        for input in [
+            "https://example.com/527206",
+            "https://www.bilibili.com/video/BV1xx",
+        ] {
+            assert!(classify_room_input(input).is_err(), "{input} 应被拒绝");
+        }
+        // 直播间链接但路径里没有房间号。
+        assert!(classify_room_input("https://live.bilibili.com/p/eden/area-tags").is_err());
+    }
+
+    #[test]
+    fn room_ids_are_extracted_from_paths_and_pages() {
+        assert_eq!(extract_room_id("/527206"), Some(527206));
+        assert_eq!(extract_room_id("/h5/527206"), Some(527206));
+        // 网页正文：域名后紧跟的第一段数字。
+        assert_eq!(
+            extract_room_id("location.href = \"https://live.bilibili.com/1010?live_from=81001\";"),
+            Some(1010)
+        );
+        assert_eq!(
+            extract_room_id("<a href=\"//live.bilibili.com/h5/7777\">"),
+            Some(7777)
+        );
+        // 0 不是合法房间号。
+        assert_eq!(extract_room_id("/0"), None);
+        assert_eq!(extract_room_id("/p/eden/area-tags"), None);
+        assert_eq!(extract_room_id(""), None);
+    }
+
+    /// 登录二维码渲染出来必须是一张能被浏览器直接显示的 PNG。
+    #[test]
+    fn qr_codes_render_as_png_images() {
+        let url =
+            "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=abcdef";
+        let png = qr_png(url, 4).unwrap();
+        // PNG 魔数。
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        // 能被 image 解码回来，尺寸与模块数对得上（二维码 + 四周静区）。
+        let decoded = image::load_from_memory(&png).unwrap();
+        let modules = qrcode::QrCode::new(url.as_bytes()).unwrap().width();
+        let expected = (modules + 8) as u32 * 4;
+        assert_eq!(decoded.width(), expected);
+        assert_eq!(decoded.height(), expected);
+        // 图片里既有黑模块也有白底。
+        let luminances: std::collections::HashSet<u8> =
+            decoded.to_luma8().pixels().map(|p| p.0[0]).collect();
+        assert!(luminances.contains(&0) && luminances.contains(&255));
     }
 }

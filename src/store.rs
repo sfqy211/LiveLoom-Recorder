@@ -1,13 +1,26 @@
 use crate::capture::Room;
-use anyhow::{Context, Result};
+use crate::pipeline::{OutboxKind, PipelineConfig, Secret, StoredPipeline};
+use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
+use anyhow::{ensure, Context, Result};
 use liveloom_contract::Batch;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// 单批上传的载荷上限。按字节而非条数，见 `next_batch` 的说明。
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
+
+/// 默认的中心站默认房间同步间隔（秒）。
+pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 60;
+
+/// 数据库文件名（位于状态目录下）。
+const DATABASE_FILE: &str = "archive.sqlite3";
 
 #[derive(Deserialize, Serialize)]
 pub enum Item {
@@ -20,7 +33,11 @@ pub struct Store(Connection);
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
         fs::create_dir_all(state)?;
-        let db = Connection::open(state.join("archive.sqlite3"))?;
+        // 状态目录里有 B 站 Cookie 与节点令牌：只允许本用户访问。
+        restrict_permissions(state, 0o700);
+        let database = state.join(DATABASE_FILE);
+        let db = Connection::open(&database)?;
+        restrict_permissions(&database, 0o600);
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -54,20 +71,58 @@ impl Store {
              -- 与 observations 分开：这些是「整场一个值」，不随事件队列消费。
              CREATE TABLE IF NOT EXISTS session_summary (
                 room TEXT PRIMARY KEY, summary TEXT NOT NULL
+             );
+             -- 运行时设置（中心站地址、节点令牌、容量、流水线配置），整份 JSON 存一行。
+             CREATE TABLE IF NOT EXISTS settings (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL
+             );
+             -- 控制台里管理起来的 B 站账号。status 取 healthy / cooling / dead / unverified。
+             CREATE TABLE IF NOT EXISTS managed_accounts (
+                uid INTEGER PRIMARY KEY, username TEXT NOT NULL DEFAULT '',
+                cookie_file TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'healthy', status_reason TEXT,
+                cooldown_until_ms INTEGER, updated_at_ms INTEGER NOT NULL
+             );
+             -- 控制台里管理起来的房间。source 为 local（手动添加）或 hub（中心站下发）。
+             -- audio_subtitle_enabled / ai_analysis_enabled 为 NULL 表示跟随全局开关。
+             CREATE TABLE IF NOT EXISTS managed_rooms (
+                room_id INTEGER PRIMARY KEY, source TEXT NOT NULL DEFAULT 'local',
+                enabled INTEGER NOT NULL DEFAULT 1, remark TEXT, streamer_uid TEXT,
+                streamer_name TEXT, title TEXT, avatar_url TEXT, cover_url TEXT, guild TEXT,
+                audio_subtitle_enabled INTEGER, ai_analysis_enabled INTEGER,
+                created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+             );
+             -- 用户在控制台里删掉的中心站默认房间。记下来，同步时才不会每隔
+             -- sync_interval_secs 又把它加回来。
+             CREATE TABLE IF NOT EXISTS hub_room_tombstones (
+                room_id INTEGER PRIMARY KEY, deleted_at_ms INTEGER NOT NULL
+             );
+             -- 用户在控制台里删除的账号。启动导入（--config / 自动发现）时跳过，
+             -- 否则删掉的账号一重启又回来了。
+             CREATE TABLE IF NOT EXISTS account_tombstones (
+                uid INTEGER PRIMARY KEY, removed_at_ms INTEGER NOT NULL
              );",
         )?;
-        // 老库的 outbox 没有 inflight 列。SQLite 不支持 ADD COLUMN IF NOT EXISTS，
+        // 老库的 outbox 没有 inflight / kind 列。SQLite 不支持 ADD COLUMN IF NOT EXISTS，
         // 只能先查 PRAGMA 再决定是否加。
-        let has_inflight = db
-            .prepare("PRAGMA table_info(outbox)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|name| name == "inflight");
-        if !has_inflight {
+        if !has_column(&db, "outbox", "inflight")? {
             db.execute(
                 "ALTER TABLE outbox ADD COLUMN inflight INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        // outbox.kind 标记这批数据是什么：弹幕批次、字幕批次还是 AI 报告。
+        // 老库里的行全是弹幕批次，默认值正好是它。
+        if !has_column(&db, "outbox", "kind")? {
+            db.execute(
+                "ALTER TABLE outbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'batch'",
+                [],
+            )?;
+        }
+        // WAL / SHM 是 WAL 模式启用后才出现的，同样收紧。
+        for suffix in ["-wal", "-shm"] {
+            restrict_permissions(&state.join(format!("{DATABASE_FILE}{suffix}")), 0o600);
         }
         Ok(Self(db))
     }
@@ -155,21 +210,33 @@ impl Store {
     }
 
     // Allocate the UUID, freeze its body, and consume observations atomically, before HTTP.
-    /// 取下一批待发送的数据。
+    /// 取下一批待发送的弹幕批次。
     ///
     /// 多房间并发录制时同一批可能被重复取走，用 `inflight` 标记避免：
     /// - 上一轮发送失败留下的批次（`inflight=0`）优先重发，保证顺序；
     /// - 同时允许为**其它房间**生成新批次，不能因为某个房间有在途批次就
     ///   把整条上传流水堵住。
+    ///
+    /// 只取 [`OutboxKind::Batch`]：字幕批次、AI 报告各有各的上传接口，
+    /// 不能混进这里发到 `/api/v1/batches`。
     pub fn next_batch(&mut self) -> Result<Option<(String, String)>> {
+        self.next_batch_of(OutboxKind::Batch)
+    }
+
+    /// 取下一批指定类型的待发数据。
+    ///
+    /// 只有弹幕批次会从 observations 现场打包；其它类型（字幕、AI 报告）由
+    /// 各自的流水线整件入队（见 [`Self::enqueue`]），这里只负责重发。
+    pub fn next_batch_of(&mut self, kind: OutboxKind) -> Result<Option<(String, String)>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // 先看重发队列里有没有没人取的批次。
         let retry: Option<(String, String)> = tx
             .query_row(
-                "SELECT id,body FROM outbox WHERE sent=0 AND inflight=0 ORDER BY rowid LIMIT 1",
-                [],
+                "SELECT id,body FROM outbox
+                 WHERE sent=0 AND inflight=0 AND kind=?1 ORDER BY rowid LIMIT 1",
+                [kind.as_str()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -177,6 +244,9 @@ impl Store {
             tx.execute("UPDATE outbox SET inflight=1 WHERE id=?1", [id])?;
             tx.commit()?;
             return Ok(Some((id.clone(), body.clone())));
+        }
+        if kind != OutboxKind::Batch {
+            return Ok(None);
         }
         // 所有待发批次都在途：可能还有别的房间的事件可以打包，继续往下面走。
         let room_json: Option<String> = tx
@@ -196,9 +266,8 @@ impl Store {
         // 上限 512KB 是经验值：一条 Batch 的 JSON 开销（字段名、id、时间戳）
         // 让单条事件约 300–600 字节，512KB 大约 1000–1700 条。
         let rows = {
-            let mut q = tx.prepare(
-                "SELECT id,item FROM observations WHERE held=0 AND room=?1 ORDER BY id",
-            )?;
+            let mut q = tx
+                .prepare("SELECT id,item FROM observations WHERE held=0 AND room=?1 ORDER BY id")?;
             let mut mapped = q.query_map([&room_json], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
@@ -254,11 +323,35 @@ impl Store {
         let id = batch.batch_id.to_string();
         let body = serde_json::to_string(&batch)?;
         tx.execute(
-            "INSERT INTO outbox(id,body,inflight) VALUES(?1,?2,1)",
+            "INSERT INTO outbox(id,body,inflight,kind) VALUES(?1,?2,1,'batch')",
             params![id, body],
         )?;
         tx.commit()?;
         Ok(Some((id, body)))
+    }
+
+    /// 整件入队一条待发数据（字幕批次、AI 报告用）。
+    ///
+    /// 弹幕批次不走这里：它由 [`Self::next_batch`] 从 observations 现场打包。
+    pub fn enqueue(&self, kind: OutboxKind, id: &str, body: &str) -> Result<()> {
+        ensure!(
+            kind != OutboxKind::Batch,
+            "danmaku batches are built by next_batch, use record() instead"
+        );
+        self.0.execute(
+            "INSERT INTO outbox(id,body,inflight,kind) VALUES(?1,?2,0,?3)",
+            params![id, body, kind.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// 某条 outbox 记录的类型；记录不存在或类型未知时为 `None`。
+    pub fn outbox_kind(&self, id: &str) -> Result<Option<OutboxKind>> {
+        let raw: Option<String> = self
+            .0
+            .query_row("SELECT kind FROM outbox WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(raw.as_deref().and_then(OutboxKind::parse))
     }
 
     pub fn acknowledged(&mut self, id: &str) -> Result<()> {
@@ -272,7 +365,11 @@ impl Store {
             })
             .optional()?
             .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-            .and_then(|body| body.get("room_id").and_then(|v| v.as_str()).map(str::to_string));
+            .and_then(|body| {
+                body.get("room_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
         tx.execute("UPDATE outbox SET sent=1, inflight=0 WHERE id=?1", [id])?;
         if let Some(room) = room {
             // 只清「已经上报过」的部分：watched/likes 是累计值，下一批带上更新的
@@ -354,10 +451,26 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        // 每个房间一份状态，前端按 room 展示。
+        Ok(serde_json::json!({
+            "queued_observations": count("SELECT COUNT(*) FROM observations WHERE held=0")?,
+            "unresolved_observations": count("SELECT COUNT(*) FROM observations WHERE held=1")?,
+            "pending_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0")?,
+            "rejected_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0")?,
+            "sent_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1")?,
+            "dropped_events": count("SELECT COALESCE(SUM(count),0) FROM dropped_events")?,
+            "rooms": self.capture_statuses()?,
+            "last_upload_ms": last_upload_ms,
+            "upload_error": upload_error,
+        }))
+    }
+
+    /// 每个房间一份采集状态（带 `room_id`），按房间号排序。
+    pub fn capture_statuses(&self) -> Result<Vec<serde_json::Value>> {
         let mut rooms = Vec::new();
         {
-            let mut q = self.0.prepare("SELECT room, status FROM capture_status ORDER BY room")?;
+            let mut q = self
+                .0
+                .prepare("SELECT room, status FROM capture_status ORDER BY room")?;
             let rows = q.query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
@@ -370,23 +483,626 @@ impl Store {
                 rooms.push(status);
             }
         }
-        Ok(serde_json::json!({
-            "queued_observations": count("SELECT COUNT(*) FROM observations WHERE held=0")?,
-            "unresolved_observations": count("SELECT COUNT(*) FROM observations WHERE held=1")?,
-            "pending_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0")?,
-            "rejected_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0")?,
-            "sent_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1")?,
-            "dropped_events": count("SELECT COALESCE(SUM(count),0) FROM dropped_events")?,
-            "rooms": rooms,
-            "last_upload_ms": last_upload_ms,
-            "upload_error": upload_error,
-        }))
+        Ok(rooms)
+    }
+
+    /// 某个房间的采集状态；没录过就是 `None`。
+    pub fn capture_status(&self, room: &str) -> Result<Option<serde_json::Value>> {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT status FROM capture_status WHERE room=?1",
+                [room],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let mut status: serde_json::Value = serde_json::from_str(&raw)?;
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert(
+                "room_id".into(),
+                serde_json::Value::String(room.to_string()),
+            );
+        }
+        Ok(Some(status))
+    }
+
+    // -----------------------------------------------------------------
+    // 运行时设置
+    // -----------------------------------------------------------------
+
+    /// 读取运行时设置；从没保存过就是默认值。
+    pub fn settings(&self) -> Result<RuntimeSettings> {
+        let raw: Option<String> = self
+            .0
+            .query_row("SELECT json FROM settings WHERE singleton=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(match raw {
+            Some(json) => serde_json::from_str::<SettingsRow>(&json)?.into(),
+            None => RuntimeSettings::default(),
+        })
+    }
+
+    /// 是否已经保存过设置。用来区分「首次启动，可以写入种子值」和「用户改过了」。
+    pub fn settings_saved(&self) -> Result<bool> {
+        let saved: i64 =
+            self.0
+                .query_row("SELECT COUNT(*) FROM settings WHERE singleton=1", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(saved > 0)
+    }
+
+    /// 整份覆盖写入运行时设置。
+    ///
+    /// 节点令牌与流水线的 `api_key` 以明文落在这个文件里——所以数据库文件
+    /// 与所在目录都收紧为仅本用户可读写，见 [`Store::open`]。
+    pub fn save_settings(&self, settings: &RuntimeSettings) -> Result<()> {
+        let json = serde_json::to_string(&SettingsRow::from(settings.clone()))?;
+        self.0.execute(
+            "INSERT INTO settings(singleton,json,updated_at_ms) VALUES(1,?1,?2)
+             ON CONFLICT(singleton) DO UPDATE SET json=excluded.json, updated_at_ms=excluded.updated_at_ms",
+            params![json, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // 受管账号
+    // -----------------------------------------------------------------
+
+    pub fn managed_accounts(&self) -> Result<Vec<ManagedAccount>> {
+        let mut query = self.0.prepare(
+            "SELECT uid, username, cookie_file, source, status, status_reason, cooldown_until_ms, updated_at_ms
+             FROM managed_accounts ORDER BY uid",
+        )?;
+        let rows = query.query_map([], account_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn managed_account(&self, uid: u64) -> Result<Option<ManagedAccount>> {
+        Ok(self.0
+            .query_row(
+                "SELECT uid, username, cookie_file, source, status, status_reason, cooldown_until_ms, updated_at_ms
+                 FROM managed_accounts WHERE uid=?1",
+                [uid as i64],
+                account_from_row,
+            )
+            .optional()?)
+    }
+
+    /// 插入或整体替换一个账号。
+    pub fn upsert_managed_account(&self, account: &ManagedAccount) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO managed_accounts
+                 (uid, username, cookie_file, source, status, status_reason, cooldown_until_ms, updated_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(uid) DO UPDATE SET
+                 username=excluded.username, cookie_file=excluded.cookie_file, source=excluded.source,
+                 status=excluded.status, status_reason=excluded.status_reason,
+                 cooldown_until_ms=excluded.cooldown_until_ms, updated_at_ms=excluded.updated_at_ms",
+            params![
+                account.uid as i64,
+                account.username,
+                path_text(&account.cookie_file),
+                account.source,
+                account.status.as_str(),
+                account.status_reason,
+                account.cooldown_until_ms,
+                account.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 只更新健康状态（与可选的昵称），不动 Cookie 路径与来源。
+    ///
+    /// 返回 `false` 表示这个账号已不存在。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_health(
+        &self,
+        uid: u64,
+        status: AccountStatus,
+        reason: Option<&str>,
+        cooldown_until_ms: Option<i64>,
+        username: Option<&str>,
+    ) -> Result<bool> {
+        let updated = self.0.execute(
+            "UPDATE managed_accounts
+             SET status=?2, status_reason=?3, cooldown_until_ms=?4, updated_at_ms=?5,
+                 username=COALESCE(?6, username)
+             WHERE uid=?1",
+            params![
+                uid as i64,
+                status.as_str(),
+                reason,
+                cooldown_until_ms,
+                now_ms(),
+                username,
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// 删除账号记录，返回是否真的删了。
+    pub fn delete_managed_account(&self, uid: u64) -> Result<bool> {
+        Ok(self
+            .0
+            .execute("DELETE FROM managed_accounts WHERE uid=?1", [uid as i64])?
+            > 0)
+    }
+
+    pub fn tombstoned_accounts(&self) -> Result<Vec<u64>> {
+        self.uids("SELECT uid FROM account_tombstones ORDER BY uid")
+    }
+
+    pub fn tombstone_account(&self, uid: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO account_tombstones(uid, removed_at_ms) VALUES(?1, ?2)",
+            params![uid as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn untombstone_account(&self, uid: u64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM account_tombstones WHERE uid=?1", [uid as i64])?;
+        Ok(())
+    }
+
+    fn uids(&self, sql: &str) -> Result<Vec<u64>> {
+        let mut query = self.0.prepare(sql)?;
+        let rows = query.query_map([], |row| row.get::<_, i64>(0))?;
+        rows.map(|row| Ok(row? as u64)).collect()
+    }
+
+    // -----------------------------------------------------------------
+    // 受管房间
+    // -----------------------------------------------------------------
+
+    pub fn managed_rooms(&self) -> Result<Vec<ManagedRoom>> {
+        let mut query = self.0.prepare(
+            "SELECT room_id, source, enabled, remark, streamer_uid, streamer_name, title,
+                    avatar_url, cover_url, guild, audio_subtitle_enabled, ai_analysis_enabled,
+                    created_at_ms, updated_at_ms
+             FROM managed_rooms ORDER BY created_at_ms, room_id",
+        )?;
+        let rows = query.query_map([], room_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn managed_room(&self, room_id: u64) -> Result<Option<ManagedRoom>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT room_id, source, enabled, remark, streamer_uid, streamer_name, title,
+                        avatar_url, cover_url, guild, audio_subtitle_enabled, ai_analysis_enabled,
+                        created_at_ms, updated_at_ms
+                 FROM managed_rooms WHERE room_id=?1",
+                [room_id as i64],
+                room_from_row,
+            )
+            .optional()?)
+    }
+
+    /// 插入或整体替换一个房间。`created_at_ms` 以库里已有的为准（新建时用传入值）。
+    pub fn upsert_managed_room(&self, room: &ManagedRoom) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO managed_rooms
+                 (room_id, source, enabled, remark, streamer_uid, streamer_name, title,
+                  avatar_url, cover_url, guild, audio_subtitle_enabled, ai_analysis_enabled,
+                  created_at_ms, updated_at_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(room_id) DO UPDATE SET
+                 source=excluded.source, enabled=excluded.enabled, remark=excluded.remark,
+                 streamer_uid=excluded.streamer_uid, streamer_name=excluded.streamer_name,
+                 title=excluded.title, avatar_url=excluded.avatar_url, cover_url=excluded.cover_url,
+                 guild=excluded.guild, audio_subtitle_enabled=excluded.audio_subtitle_enabled,
+                 ai_analysis_enabled=excluded.ai_analysis_enabled,
+                 updated_at_ms=excluded.updated_at_ms",
+            params![
+                room.room_id as i64,
+                room.source,
+                room.enabled,
+                room.remark,
+                room.streamer_uid,
+                room.streamer_name,
+                room.title,
+                room.avatar_url,
+                room.cover_url,
+                // 公会三态：NULL = 不知道，空串 = 查过了、没有公会。
+                room.guild.as_ref().map(|guild| match guild.as_deref() {
+                    Some(name) => name.to_string(),
+                    None => String::new(),
+                }),
+                room.audio_subtitle_enabled,
+                room.ai_analysis_enabled,
+                room.created_at_ms,
+                room.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 删除房间记录，返回是否真的删了。
+    pub fn delete_managed_room(&self, room_id: u64) -> Result<bool> {
+        Ok(self.0.execute(
+            "DELETE FROM managed_rooms WHERE room_id=?1",
+            [room_id as i64],
+        )? > 0)
+    }
+
+    pub fn tombstoned_rooms(&self) -> Result<Vec<u64>> {
+        self.uids("SELECT room_id FROM hub_room_tombstones ORDER BY room_id")
+    }
+
+    pub fn tombstone_room(&self, room_id: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO hub_room_tombstones(room_id, deleted_at_ms) VALUES(?1, ?2)",
+            params![room_id as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn untombstone_room(&self, room_id: u64) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM hub_room_tombstones WHERE room_id=?1",
+            [room_id as i64],
+        )?;
+        Ok(())
     }
 }
+
+fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedAccount> {
+    Ok(ManagedAccount {
+        uid: row.get::<_, i64>(0)? as u64,
+        username: row.get(1)?,
+        cookie_file: PathBuf::from(row.get::<_, String>(2)?),
+        source: row.get(3)?,
+        status: AccountStatus::parse(&row.get::<_, String>(4)?),
+        status_reason: row.get(5)?,
+        cooldown_until_ms: row.get(6)?,
+        updated_at_ms: row.get(7)?,
+    })
+}
+
+fn room_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagedRoom> {
+    let guild: Option<String> = row.get(9)?;
+    Ok(ManagedRoom {
+        room_id: row.get::<_, i64>(0)? as u64,
+        source: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        remark: row.get(3)?,
+        streamer_uid: row.get(4)?,
+        streamer_name: row.get(5)?,
+        title: row.get(6)?,
+        avatar_url: row.get(7)?,
+        cover_url: row.get(8)?,
+        guild: guild.map(|value| (!value.is_empty()).then_some(value)),
+        audio_subtitle_enabled: row.get::<_, Option<i64>>(10)?.map(|value| value != 0),
+        ai_analysis_enabled: row.get::<_, Option<i64>>(11)?.map(|value| value != 0),
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+/// 账号健康状态（`managed_accounts.status` 列）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountStatus {
+    /// 登录态校验通过，可以分配房间。
+    Healthy,
+    /// 被 B 站临时风控，冷却到期后自动恢复。
+    Cooling,
+    /// 登录态失效，需要重新登录。
+    Dead,
+    /// 还没校验过，或者校验时网络不通。
+    Unverified,
+}
+
+impl AccountStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountStatus::Healthy => "healthy",
+            AccountStatus::Cooling => "cooling",
+            AccountStatus::Dead => "dead",
+            AccountStatus::Unverified => "unverified",
+        }
+    }
+
+    /// 库里出现不认识的状态值时按「未校验」处理：宁可多校验一次，
+    /// 也不要把一个未知状态的账号当成健康的拿去分配房间。
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "healthy" => AccountStatus::Healthy,
+            "cooling" => AccountStatus::Cooling,
+            "dead" => AccountStatus::Dead,
+            _ => AccountStatus::Unverified,
+        }
+    }
+}
+
+/// 账号来源（`managed_accounts.source` 列）。
+pub mod account_source {
+    /// 控制台里扫码或粘贴 Cookie 添加。
+    pub const MANUAL: &str = "manual";
+    /// 启动参数 `--bili-cookie-file` 指定。
+    pub const FILE: &str = "file";
+    /// `--config` 导入的配置文件。
+    pub const CONFIG: &str = "config";
+    /// 环境变量 `LIVELOOM_BILI_COOKIE`。
+    pub const ENV: &str = "env";
+    /// 启动时在状态目录里自动发现的旧 Cookie 文件。
+    pub const DISCOVERED: &str = "discovered";
+}
+
+/// 房间来源（`managed_rooms.source` 列）。
+pub mod room_source {
+    /// 用户手动添加，或启动参数 `--room` / `--config` 导入。
+    pub const LOCAL: &str = "local";
+    /// 中心站下发的默认房间。
+    pub const HUB: &str = "hub";
+}
+
+/// `managed_accounts` 的一行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedAccount {
+    pub uid: u64,
+    pub username: String,
+    /// Cookie 文件路径。文件内容不进数据库。
+    pub cookie_file: PathBuf,
+    pub source: String,
+    pub status: AccountStatus,
+    pub status_reason: Option<String>,
+    /// 冷却到期时间（Unix 毫秒），仅 `cooling` 状态有值。
+    pub cooldown_until_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// `managed_rooms` 的一行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedRoom {
+    pub room_id: u64,
+    pub source: String,
+    pub enabled: bool,
+    pub remark: Option<String>,
+    pub streamer_uid: Option<String>,
+    pub streamer_name: Option<String>,
+    pub title: Option<String>,
+    pub avatar_url: Option<String>,
+    pub cover_url: Option<String>,
+    /// 主播所属公会，三态（与上传契约一致）：`None` = 不知道；
+    /// `Some(None)` = 查到了、没有公会；`Some(Some(name))` = 有公会。
+    pub guild: Option<Option<String>>,
+    /// `None` = 跟随全局流水线开关。
+    pub audio_subtitle_enabled: Option<bool>,
+    /// `None` = 跟随全局流水线开关。
+    pub ai_analysis_enabled: Option<bool>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// 运行时设置：控制台「设置」页看到的那一份。
+///
+/// 故意**不**实现 `Serialize`：里面有 [`Secret`]。对外一律用
+/// [`crate::runtime::SettingsView`]（只含打码值），落盘用私有的 `SettingsRow`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    /// 中心站地址：HTTPS，或回环地址的 HTTP。
+    pub server_url: Option<String>,
+    /// 中心站暴露的 Unix socket。与 `server_url` 同时配置时以 `server_url` 为准。
+    pub socket_path: Option<String>,
+    /// 节点令牌（`LIVELOOM_NODE_TOKEN`）。
+    pub node_token: Secret,
+    pub account_capacity: usize,
+    /// 是否从中心站拉取默认房间。
+    pub hub_default_rooms_enabled: bool,
+    pub sync_interval_secs: u64,
+    pub pipeline: PipelineConfig,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            server_url: None,
+            socket_path: None,
+            node_token: Secret::default(),
+            account_capacity: DEFAULT_ACCOUNT_CAPACITY,
+            hub_default_rooms_enabled: true,
+            sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            pipeline: PipelineConfig::default(),
+        }
+    }
+}
+
+/// [`RuntimeSettings`] 的落盘形态。密钥只在这里以明文出现，且只进数据库文件。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct SettingsRow {
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
+    socket_path: Option<String>,
+    #[serde(default)]
+    node_token: Option<String>,
+    #[serde(default = "default_account_capacity")]
+    account_capacity: usize,
+    #[serde(default = "default_true")]
+    hub_default_rooms_enabled: bool,
+    #[serde(default = "default_sync_interval")]
+    sync_interval_secs: u64,
+    #[serde(default)]
+    pipeline: StoredPipeline,
+}
+
+impl Default for SettingsRow {
+    fn default() -> Self {
+        RuntimeSettings::default().into()
+    }
+}
+
+impl From<RuntimeSettings> for SettingsRow {
+    fn from(settings: RuntimeSettings) -> Self {
+        Self {
+            server_url: settings.server_url,
+            socket_path: settings.socket_path,
+            node_token: settings.node_token.expose().map(str::to_string),
+            account_capacity: settings.account_capacity,
+            hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
+            sync_interval_secs: settings.sync_interval_secs,
+            pipeline: settings.pipeline.into(),
+        }
+    }
+}
+
+impl From<SettingsRow> for RuntimeSettings {
+    fn from(row: SettingsRow) -> Self {
+        Self {
+            server_url: row.server_url,
+            socket_path: row.socket_path,
+            node_token: Secret::new(row.node_token),
+            account_capacity: row.account_capacity.max(1),
+            hub_default_rooms_enabled: row.hub_default_rooms_enabled,
+            sync_interval_secs: row.sync_interval_secs,
+            pipeline: row.pipeline.into(),
+        }
+    }
+}
+
+fn default_account_capacity() -> usize {
+    DEFAULT_ACCOUNT_CAPACITY
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sync_interval() -> u64 {
+    DEFAULT_SYNC_INTERVAL_SECS
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// 当前 Unix 毫秒。
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut query = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// 多任务共享的 Store
+// ---------------------------------------------------------------------------
+
+/// 可以在多个任务之间共享的 [`Store`]。
+///
+/// rusqlite 的 `Connection` 是 `Send` 但不是 `Sync`。录制任务、上传循环、
+/// Web 请求都要读写同一个库，所以用一把互斥锁包起来。
+///
+/// **不要跨 `.await` 持锁**：上传时只在「取批次」「确认/拒绝」这两瞬间各拿一次，
+/// 等 HTTP 响应期间锁是放开的，否则中心站一慢，所有房间的录制都会跟着卡住。
+/// [`Self::with`] 强制每次只做一段同步操作，正是为此。
+#[derive(Clone)]
+pub struct SharedStore(Arc<Mutex<Store>>);
+
+impl SharedStore {
+    pub fn open(state: &Path) -> Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(Store::open(state)?))))
+    }
+
+    /// 在锁内执行一段同步的数据库操作。
+    pub fn with<R>(&self, operation: impl FnOnce(&mut Store) -> Result<R>) -> Result<R> {
+        operation(&mut self.lock())
+    }
+
+    /// 直接拿锁。只在需要多次调用 `Store` 方法、且中间不跨 `.await` 时使用。
+    pub fn lock(&self) -> MutexGuard<'_, Store> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl std::fmt::Debug for SharedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedStore")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 状态目录里的敏感文件
+// ---------------------------------------------------------------------------
+
+/// 写入只允许本用户读写的文本文件（Cookie、令牌之类）。
+///
+/// Unix 上以 `0600` 创建，文件从出现那一刻起就不对其他用户可读，
+/// 而不是先写完再 chmod。
+pub fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let result = write_file(path, contents);
+    result.with_context(|| format!("写入文件失败：{}", path.display()))
+}
+
+#[cfg(unix)]
+fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    fs::write(path, contents)
+}
+
+/// 创建（或收紧）一个只允许本用户进入的目录，例如 `<state>/cookies`。
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    restrict_permissions(path, 0o700);
+    Ok(())
+}
+
+/// Unix：把文件/目录权限收紧到 `mode`。其它平台是空操作。
+///
+/// 权限收不紧不应该让节点起不来（例如挂载卷不支持 chmod）：影响只是
+/// 「别的用户能不能读到」，所以失败时只记一条调试日志。
+#[cfg(unix)]
+fn restrict_permissions(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        tracing::debug!(path = %path.display(), %error, "无法收紧文件权限");
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path, _mode: u32) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::OutboxKind;
     use danmaku_kit::protocol;
     use serde_json::json;
 
@@ -513,7 +1229,11 @@ mod tests {
         let big = "x".repeat(2_000);
         let total = 400;
         for i in 0..total {
-            store.record(&room, false, Item::Event(event(7_300_000_000_000 + i, &big)))?;
+            store.record(
+                &room,
+                false,
+                Item::Event(event(7_300_000_000_000 + i, &big)),
+            )?;
         }
         let (_, body) = store.next_batch()?.expect("first batch");
         assert!(
@@ -602,6 +1322,381 @@ mod tests {
         let (_, body) = store.next_batch()?.expect("batch");
         let value: serde_json::Value = serde_json::from_str(&body)?;
         assert!(value.get("guild").is_none());
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // 迁移与运行时设置
+    // ------------------------------------------------------------------
+
+    /// 最早期的库：outbox 没有 inflight 也没有 kind 列。升级后旧行要照常重发。
+    #[test]
+    fn old_database_without_inflight_or_kind_columns_is_migrated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = Connection::open(dir.path().join("archive.sqlite3"))?;
+        legacy.execute_batch(
+            "CREATE TABLE outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO outbox(id, body, sent) VALUES('legacy-1', '{\"batch_id\":\"legacy-1\"}', 0);",
+        )?;
+        drop(legacy);
+
+        let mut store = Store::open(dir.path())?;
+        {
+            let mut query = store.0.prepare("PRAGMA table_info(outbox)")?;
+            let columns: Vec<String> = query
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert!(columns.iter().any(|name| name == "inflight"));
+            assert!(columns.iter().any(|name| name == "kind"));
+        }
+        // 旧行默认是弹幕批次，且没有被标成在途。
+        let (kind, inflight): (String, i64) = store.0.query_row(
+            "SELECT kind, inflight FROM outbox WHERE id='legacy-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(kind, "batch");
+        assert_eq!(inflight, 0);
+        assert_eq!(store.outbox_kind("legacy-1")?, Some(OutboxKind::Batch));
+        let (id, _) = store
+            .next_batch()?
+            .context("legacy batch must still be sent")?;
+        assert_eq!(id, "legacy-1");
+        // 重复打开是幂等的：迁移不会加第二遍。
+        let again = Store::open(dir.path())?;
+        let count: i64 = again.0.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('outbox') WHERE name='kind'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 1);
+        // 新建的控制台表也都在。
+        for table in [
+            "settings",
+            "managed_accounts",
+            "managed_rooms",
+            "hub_room_tombstones",
+            "account_tombstones",
+        ] {
+            let exists: i64 = again.0.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |row| row.get(0),
+            )?;
+            assert_eq!(exists, 1, "缺少表 {table}");
+        }
+        Ok(())
+    }
+
+    fn sample_settings() -> RuntimeSettings {
+        RuntimeSettings {
+            server_url: Some("http://127.0.0.1:8080".into()),
+            socket_path: Some("/run/liveloom/ingest.sock".into()),
+            node_token: Secret::from_raw("lln_node_token_0001"),
+            account_capacity: 5,
+            hub_default_rooms_enabled: false,
+            sync_interval_secs: 120,
+            pipeline: crate::pipeline::PipelineConfig {
+                audio_subtitle: crate::pipeline::AudioSubtitleConfig {
+                    enabled: true,
+                    base_url: "http://127.0.0.1:9000/v1".into(),
+                    api_key: Secret::from_raw("asr-secret"),
+                    ..Default::default()
+                },
+                ai_analysis: crate::pipeline::AiAnalysisConfig {
+                    api_key: Secret::from_raw("ai-secret"),
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn settings_round_trip_through_the_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        // 从没保存过：默认值。
+        assert!(!store.settings_saved()?);
+        let defaults = store.settings()?;
+        assert_eq!(defaults, RuntimeSettings::default());
+        assert_eq!(defaults.account_capacity, DEFAULT_ACCOUNT_CAPACITY);
+        assert_eq!(defaults.sync_interval_secs, 60);
+        assert!(!defaults.node_token.is_set());
+
+        let settings = sample_settings();
+        store.save_settings(&settings)?;
+        assert!(store.settings_saved()?);
+        assert_eq!(store.settings()?, settings);
+        // 重启后读回一致，密钥原样保留。
+        let reopened = Store::open(dir.path())?.settings()?;
+        assert_eq!(reopened, settings);
+        assert_eq!(reopened.node_token.expose(), Some("lln_node_token_0001"));
+        assert_eq!(
+            reopened.pipeline.audio_subtitle.api_key.expose(),
+            Some("asr-secret")
+        );
+
+        // 整份覆盖：清掉令牌后读回也是空。
+        let mut cleared = settings.clone();
+        cleared.node_token = Secret::default();
+        store.save_settings(&cleared)?;
+        assert!(!store.settings()?.node_token.is_set());
+        Ok(())
+    }
+
+    /// 老库的 settings.json 没有后加的字段：缺的回到默认值。
+    #[test]
+    fn settings_json_missing_fields_reads_back_as_defaults() -> Result<()> {
+        let row: SettingsRow = serde_json::from_str(
+            r#"{"server_url": "https://liveloom.example.com", "node_token": "lln_old"}"#,
+        )?;
+        let settings = RuntimeSettings::from(row);
+        assert_eq!(
+            settings.server_url.as_deref(),
+            Some("https://liveloom.example.com")
+        );
+        assert_eq!(settings.account_capacity, DEFAULT_ACCOUNT_CAPACITY);
+        assert!(settings.hub_default_rooms_enabled);
+        assert_eq!(settings.sync_interval_secs, 60);
+        assert_eq!(
+            settings.pipeline,
+            crate::pipeline::PipelineConfig::default()
+        );
+        // 容量为 0 会让所有房间都分不到账号：读回时抬到 1。
+        let zero: SettingsRow = serde_json::from_str(r#"{"account_capacity": 0}"#)?;
+        assert_eq!(RuntimeSettings::from(zero).account_capacity, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_accounts_crud() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        assert!(store.managed_accounts()?.is_empty());
+
+        let account = ManagedAccount {
+            uid: 42,
+            username: "观众甲".into(),
+            cookie_file: PathBuf::from("/data/cookies/uid-42.txt"),
+            source: account_source::MANUAL.to_string(),
+            status: AccountStatus::Healthy,
+            status_reason: None,
+            cooldown_until_ms: None,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_managed_account(&account)?;
+        assert_eq!(store.managed_accounts()?, vec![account.clone()]);
+        assert_eq!(store.managed_account(42)?, Some(account.clone()));
+        assert_eq!(store.managed_account(43)?, None);
+
+        // 只改健康状态：Cookie 路径与来源保持不变。
+        assert!(store.update_account_health(
+            42,
+            AccountStatus::Cooling,
+            Some("风控"),
+            Some(1_700_000),
+            Some("新昵称")
+        )?);
+        let updated = store.managed_account(42)?.unwrap();
+        assert_eq!(updated.status, AccountStatus::Cooling);
+        assert_eq!(updated.status_reason.as_deref(), Some("风控"));
+        assert_eq!(updated.cooldown_until_ms, Some(1_700_000));
+        assert_eq!(updated.username, "新昵称");
+        assert_eq!(updated.cookie_file, account.cookie_file);
+        assert_eq!(updated.source, account_source::MANUAL);
+        // 不存在的账号：更新不生效、不报错。
+        assert!(!store.update_account_health(43, AccountStatus::Healthy, None, None, None)?);
+
+        // 同 uid 再写一次是替换，不是第二行。
+        store.upsert_managed_account(&ManagedAccount {
+            source: account_source::CONFIG.to_string(),
+            ..account.clone()
+        })?;
+        let accounts = store.managed_accounts()?;
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].source, account_source::CONFIG);
+
+        assert!(store.delete_managed_account(42)?);
+        assert!(!store.delete_managed_account(42)?);
+        assert!(store.managed_accounts()?.is_empty());
+
+        // 删除标记：阻止启动导入把账号再加回来。
+        store.tombstone_account(42)?;
+        store.tombstone_account(42)?;
+        assert_eq!(store.tombstoned_accounts()?, vec![42]);
+        store.untombstone_account(42)?;
+        assert!(store.tombstoned_accounts()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_rooms_crud_keeps_three_state_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        assert!(store.managed_rooms()?.is_empty());
+
+        let room = ManagedRoom {
+            room_id: 527206,
+            source: room_source::LOCAL.to_string(),
+            enabled: true,
+            remark: Some("测试房间".into()),
+            streamer_uid: Some("42".into()),
+            streamer_name: Some("主播".into()),
+            title: Some("标题".into()),
+            avatar_url: Some("https://i0.hdslb.com/face.jpg".into()),
+            cover_url: Some("https://i0.hdslb.com/cover.jpg".into()),
+            // 查到了、没有公会：Some(None)。
+            guild: Some(None),
+            audio_subtitle_enabled: None,
+            ai_analysis_enabled: Some(false),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        store.upsert_managed_room(&room)?;
+        assert_eq!(store.managed_rooms()?, vec![room.clone()]);
+        assert_eq!(store.managed_room(527206)?, Some(room.clone()));
+
+        // 整体替换：created_at_ms 以库里已有的为准。
+        let mut changed = room.clone();
+        changed.enabled = false;
+        changed.guild = Some(Some("八木百货".into()));
+        changed.audio_subtitle_enabled = Some(true);
+        changed.ai_analysis_enabled = None;
+        changed.remark = None;
+        changed.created_at_ms = 9_999;
+        changed.updated_at_ms = 2_000;
+        store.upsert_managed_room(&changed)?;
+        let stored = store.managed_room(527206)?.unwrap();
+        assert_eq!(stored.created_at_ms, 1_000);
+        assert!(!stored.enabled);
+        assert_eq!(stored.guild, Some(Some("八木百货".into())));
+        assert_eq!(stored.audio_subtitle_enabled, Some(true));
+        assert_eq!(stored.ai_analysis_enabled, None);
+        assert_eq!(stored.remark, None);
+
+        // 公会「不知道」：NULL。
+        let unknown_guild = ManagedRoom {
+            room_id: 7,
+            guild: None,
+            created_at_ms: 2_000,
+            streamer_name: None,
+            remark: None,
+            title: None,
+            avatar_url: None,
+            cover_url: None,
+            streamer_uid: None,
+            ..room.clone()
+        };
+        store.upsert_managed_room(&unknown_guild)?;
+        assert_eq!(store.managed_room(7)?.unwrap().guild, None);
+        // 按创建时间再按房间号排序。
+        let ids: Vec<u64> = store.managed_rooms()?.iter().map(|r| r.room_id).collect();
+        assert_eq!(ids, vec![527206, 7]);
+
+        assert!(store.delete_managed_room(7)?);
+        assert!(!store.delete_managed_room(7)?);
+        store.tombstone_room(7)?;
+        assert_eq!(store.tombstoned_rooms()?, vec![7]);
+        store.untombstone_room(7)?;
+        assert!(store.tombstoned_rooms()?.is_empty());
+        Ok(())
+    }
+
+    /// outbox 里可以同时有待发的字幕批次与 AI 报告：弹幕上传器不能把它们取走。
+    #[test]
+    fn outbox_entries_are_routed_by_kind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        store.enqueue(OutboxKind::SubtitleBatch, "sub-1", r#"{"segments":[]}"#)?;
+        store.enqueue(OutboxKind::AiAnalysis, "ai-1", r#"{"summary":"x"}"#)?;
+        assert_eq!(store.outbox_kind("sub-1")?, Some(OutboxKind::SubtitleBatch));
+        assert_eq!(store.outbox_kind("ai-1")?, Some(OutboxKind::AiAnalysis));
+        assert_eq!(store.outbox_kind("missing")?, None);
+
+        // 没有弹幕可打包，也没有待重发的弹幕批次：弹幕队列是空的。
+        assert_eq!(store.next_batch()?, None);
+        // 各自的类型各自取，且互不串台。
+        let (id, _) = store
+            .next_batch_of(OutboxKind::AiAnalysis)?
+            .context("ai report")?;
+        assert_eq!(id, "ai-1");
+        assert_eq!(store.next_batch_of(OutboxKind::AiAnalysis)?, None);
+        let (id, _) = store
+            .next_batch_of(OutboxKind::SubtitleBatch)?
+            .context("subtitle batch")?;
+        assert_eq!(id, "sub-1");
+        // 弹幕批次必须由 next_batch 现场打包，不能手工入队。
+        assert!(store.enqueue(OutboxKind::Batch, "x", "{}").is_err());
+
+        // status 里的批次计数不分类型：它们都在排队等上传。
+        let status = store.status()?;
+        assert_eq!(status["pending_batches"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_status_reads_a_single_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        assert_eq!(store.capture_status("1001")?, None);
+        crate::capture::save_status(&store, 1001, crate::capture::Phase::WaitingForLive, None)?;
+        crate::capture::save_status(
+            &store,
+            1002,
+            crate::capture::Phase::Retrying,
+            Some("连接断开".into()),
+        )?;
+        let status = store.capture_status("1001")?.context("status")?;
+        assert_eq!(status["room_id"], "1001");
+        assert_eq!(status["phase"], "waiting_for_live");
+        let status = store.capture_status("1002")?.context("status")?;
+        assert_eq!(status["phase"], "retrying");
+        assert_eq!(status["last_error"], "连接断开");
+        let all = store.capture_statuses()?;
+        assert_eq!(all.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_store_serializes_access() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SharedStore::open(dir.path())?;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        store.with(|s| s.count_dropped()).expect("count_dropped");
+                        let _ = i;
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let dropped = store.with(|s| s.status())?["dropped_events"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(dropped, 8 * 50);
+        // 中间一次失败不会毒化锁。
+        assert!(store
+            .with(|_: &mut Store| -> Result<()> { anyhow::bail!("boom") })
+            .is_err());
+        assert_eq!(store.with(|s| s.settings())?, RuntimeSettings::default());
+        Ok(())
+    }
+
+    #[test]
+    fn private_files_are_written_with_their_parent_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cookies").join("uid-42.txt");
+        write_private_file(&path, "SESSDATA=abc; bili_jct=def")?;
+        assert_eq!(fs::read_to_string(&path)?, "SESSDATA=abc; bili_jct=def");
+        // 覆盖写不会留下旧内容。
+        write_private_file(&path, "SESSDATA=new")?;
+        assert_eq!(fs::read_to_string(&path)?, "SESSDATA=new");
+        ensure_private_dir(&dir.path().join("cookies"))?;
         Ok(())
     }
 }
