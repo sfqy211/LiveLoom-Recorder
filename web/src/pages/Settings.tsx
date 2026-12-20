@@ -1,0 +1,1079 @@
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+
+import { Badge } from '../components/Badge';
+import { Button } from '../components/Button';
+import { Card, CardHeader, InfoNotice, PageHeader } from '../components/Layout';
+import { Skeleton } from '../components/Feedback';
+import { Switch } from '../components/Switch';
+import { IconAlert, IconCheck, IconChevronDown, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconZap } from '../components/icons';
+import { useToast } from '../components/Toast';
+import { useNow, useRefreshToken } from '../hooks/usePolling';
+import { api, errorMessage } from '../lib/api';
+import { cn } from '../lib/cn';
+import { formatLatency, formatNumber, formatRelative } from '../lib/format';
+import type { PageProps } from '../lib/page';
+import type { AiAnalysisSettings, AudioSubtitleSettings, SettingsResponse, SettingsUpdateRequest } from '../lib/types';
+
+// 取值范围与后端校验保持一致（src/pipeline.rs 与 RuntimeSettings），界面上先拦一道，
+// 省得提交后才被后端打回。
+const LIMITS = {
+  account_capacity: [1, 100],
+  sync_interval_secs: [10, 86_400],
+  chunk_secs: [10, 600],
+  max_asr_minutes: [1, 10_080],
+  max_chat_tokens: [1_000, 10_000_000],
+} as const;
+
+const PROVIDERS: ReadonlyArray<{ value: string; label: string; hint: string }> = [
+  {
+    value: 'openai_compatible',
+    label: 'OpenAI 兼容接口',
+    hint: '调用 OpenAI 兼容的转写接口（/audio/transcriptions），例如 https://api.openai.com/v1。',
+  },
+  {
+    value: 'local_whisper',
+    label: '本地 Whisper',
+    hint: '连接本机部署的 Whisper 服务，同样需要暴露 OpenAI 兼容接口；Base URL 填服务地址。',
+  },
+];
+
+/** 常见的音频语言提示，仅作为输入建议，仍可手填其它值。 */
+const LANGUAGE_SUGGESTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'zh', label: '中文' },
+  { value: 'en', label: '英语' },
+  { value: 'ja', label: '日语' },
+  { value: 'ko', label: '韩语' },
+  { value: 'yue', label: '粤语' },
+];
+
+/** 各字段的 DOM id，校验失败时按它聚焦到第一个出错的输入框。 */
+const FIELD_ID = {
+  server_url: 'set-server-url',
+  socket_path: 'set-socket-path',
+  node_token: 'set-node-token',
+  account_capacity: 'set-account-capacity',
+  sync_interval_secs: 'set-sync-interval',
+  asr_base_url: 'set-asr-base-url',
+  asr_api_key: 'set-asr-api-key',
+  asr_model: 'set-asr-model',
+  asr_language: 'set-asr-language',
+  asr_chunk_secs: 'set-asr-chunk-secs',
+  asr_max_minutes: 'set-asr-max-minutes',
+  asr_ffmpeg: 'set-asr-ffmpeg',
+  ai_base_url: 'set-ai-base-url',
+  ai_api_key: 'set-ai-api-key',
+  ai_model: 'set-ai-model',
+  ai_max_tokens: 'set-ai-max-tokens',
+} as const;
+
+type FieldKey = keyof typeof FIELD_ID;
+type FieldErrors = Partial<Record<FieldKey, string>>;
+
+/**
+ * 表单状态。数字字段先用字符串承载：输入过程中的空值、前导零、刚删掉一位的中间态
+ * 都不该被强制改写，提交时再统一解析。
+ */
+interface AsrForm {
+  enabled: boolean;
+  provider: string;
+  base_url: string;
+  api_key: string;
+  clear_api_key: boolean;
+  model: string;
+  language: string;
+  chunk_secs: string;
+  skip_silence: boolean;
+  max_asr_minutes_per_session: string;
+  ffmpeg_path: string;
+}
+
+interface AiForm {
+  enabled: boolean;
+  base_url: string;
+  api_key: string;
+  clear_api_key: boolean;
+  model: string;
+  include_danmaku_context: boolean;
+  max_chat_tokens_per_session: string;
+}
+
+interface FormState {
+  server_url: string;
+  socket_path: string;
+  node_token: string;
+  clear_node_token: boolean;
+  account_capacity: string;
+  hub_default_rooms_enabled: boolean;
+  sync_interval_secs: string;
+  asr: AsrForm;
+  ai: AiForm;
+}
+
+const DEFAULT_ASR: AudioSubtitleSettings = {
+  enabled: false,
+  provider: 'openai_compatible',
+  base_url: '',
+  api_key_configured: false,
+  model: 'whisper-1',
+  language: 'zh',
+  chunk_secs: 60,
+  skip_silence: true,
+  max_asr_minutes_per_session: 300,
+  ffmpeg_path: 'ffmpeg',
+};
+
+const DEFAULT_AI: AiAnalysisSettings = {
+  enabled: false,
+  base_url: '',
+  api_key_configured: false,
+  model: '',
+  include_danmaku_context: true,
+  max_chat_tokens_per_session: 300_000,
+};
+
+function toForm(settings: SettingsResponse): FormState {
+  const asr = settings.pipeline?.audio_subtitle ?? DEFAULT_ASR;
+  const ai = settings.pipeline?.ai_analysis ?? DEFAULT_AI;
+  return {
+    server_url: settings.server_url ?? '',
+    socket_path: settings.socket_path ?? '',
+    node_token: '',
+    clear_node_token: false,
+    account_capacity: String(settings.account_capacity ?? LIMITS.account_capacity[0]),
+    hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
+    sync_interval_secs: String(settings.sync_interval_secs ?? LIMITS.sync_interval_secs[0]),
+    asr: {
+      enabled: asr.enabled,
+      provider: asr.provider,
+      base_url: asr.base_url,
+      api_key: '',
+      clear_api_key: false,
+      model: asr.model,
+      language: asr.language,
+      chunk_secs: String(asr.chunk_secs),
+      skip_silence: asr.skip_silence,
+      max_asr_minutes_per_session: String(asr.max_asr_minutes_per_session),
+      ffmpeg_path: asr.ffmpeg_path,
+    },
+    ai: {
+      enabled: ai.enabled,
+      base_url: ai.base_url,
+      api_key: '',
+      clear_api_key: false,
+      model: ai.model,
+      include_danmaku_context: ai.include_danmaku_context,
+      max_chat_tokens_per_session: String(ai.max_chat_tokens_per_session),
+    },
+  };
+}
+
+/**
+ * 用于比较「有没有改动」的快照：忽略首尾空白；密钥输入框只看「有没有填」，
+ * 因为留空代表保持不变，而不是把已保存的值清掉。
+ */
+function snapshot(form: FormState): string {
+  return JSON.stringify({
+    server_url: form.server_url.trim(),
+    socket_path: form.socket_path.trim(),
+    node_token_set: form.node_token.trim() !== '',
+    clear_node_token: form.clear_node_token,
+    account_capacity: form.account_capacity.trim(),
+    hub_default_rooms_enabled: form.hub_default_rooms_enabled,
+    sync_interval_secs: form.sync_interval_secs.trim(),
+    asr: {
+      enabled: form.asr.enabled,
+      provider: form.asr.provider,
+      base_url: form.asr.base_url.trim(),
+      api_key_set: form.asr.api_key.trim() !== '',
+      clear_api_key: form.asr.clear_api_key,
+      model: form.asr.model.trim(),
+      language: form.asr.language.trim(),
+      chunk_secs: form.asr.chunk_secs.trim(),
+      skip_silence: form.asr.skip_silence,
+      max_asr_minutes_per_session: form.asr.max_asr_minutes_per_session.trim(),
+      ffmpeg_path: form.asr.ffmpeg_path.trim(),
+    },
+    ai: {
+      enabled: form.ai.enabled,
+      base_url: form.ai.base_url.trim(),
+      api_key_set: form.ai.api_key.trim() !== '',
+      clear_api_key: form.ai.clear_api_key,
+      model: form.ai.model.trim(),
+      include_danmaku_context: form.ai.include_danmaku_context,
+      max_chat_tokens_per_session: form.ai.max_chat_tokens_per_session.trim(),
+    },
+  });
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/** 解析 [min, max] 内的整数；不合法返回 null。 */
+function integer(value: string, range: readonly [number, number]): number | null {
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) return null;
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) && parsed >= range[0] && parsed <= range[1] ? parsed : null;
+}
+
+function rangeError(range: readonly [number, number], unit: string): string {
+  return `必须是 ${range[0]}–${range[1]}${unit}之间的整数`;
+}
+
+interface Validated {
+  errors: FieldErrors;
+  request: SettingsUpdateRequest | null;
+}
+
+function validate(form: FormState): Validated {
+  const errors: FieldErrors = {};
+
+  const serverUrl = form.server_url.trim();
+  const socketPath = form.socket_path.trim();
+  if (serverUrl && !isHttpUrl(serverUrl)) errors.server_url = '中心站地址必须是 http:// 或 https:// 开头的完整地址';
+
+  const accountCapacity = integer(form.account_capacity, LIMITS.account_capacity);
+  if (accountCapacity === null) errors.account_capacity = rangeError(LIMITS.account_capacity, ' ');
+  const syncInterval = integer(form.sync_interval_secs, LIMITS.sync_interval_secs);
+  if (syncInterval === null) errors.sync_interval_secs = rangeError(LIMITS.sync_interval_secs, ' ');
+
+  const asr = form.asr;
+  const asrBaseUrl = asr.base_url.trim();
+  const asrModel = asr.model.trim();
+  const language = asr.language.trim();
+  const ffmpegPath = asr.ffmpeg_path.trim();
+  if (asr.enabled && !isHttpUrl(asrBaseUrl)) errors.asr_base_url = '启用音频字幕识别需要填写 http(s) 开头的 Base URL';
+  if (asr.enabled && !asrModel) errors.asr_model = '启用音频字幕识别需要填写模型名';
+  if (!language || [...language].length > 16) errors.asr_language = '语言不能为空，且不能超过 16 个字符';
+  const chunkSecs = integer(asr.chunk_secs, LIMITS.chunk_secs);
+  if (chunkSecs === null) errors.asr_chunk_secs = rangeError(LIMITS.chunk_secs, ' 秒');
+  const maxAsrMinutes = integer(asr.max_asr_minutes_per_session, LIMITS.max_asr_minutes);
+  if (maxAsrMinutes === null) errors.asr_max_minutes = rangeError(LIMITS.max_asr_minutes, ' 分钟');
+  if (!ffmpegPath) errors.asr_ffmpeg = 'FFmpeg 路径不能为空；从 PATH 查找请填 ffmpeg';
+
+  const ai = form.ai;
+  const aiBaseUrl = ai.base_url.trim();
+  const aiModel = ai.model.trim();
+  if (ai.enabled && !isHttpUrl(aiBaseUrl)) errors.ai_base_url = '启用 AI 解析需要填写 http(s) 开头的 Base URL';
+  if (ai.enabled && !aiModel) errors.ai_model = '启用 AI 解析需要填写模型名';
+  const maxChatTokens = integer(ai.max_chat_tokens_per_session, LIMITS.max_chat_tokens);
+  if (maxChatTokens === null) errors.ai_max_tokens = rangeError(LIMITS.max_chat_tokens, ' ');
+
+  const request: SettingsUpdateRequest | null =
+    accountCapacity !== null && syncInterval !== null && chunkSecs !== null && maxAsrMinutes !== null && maxChatTokens !== null
+      ? {
+          server_url: serverUrl || null,
+          socket_path: socketPath || null,
+          ...(form.node_token.trim() ? { node_token: form.node_token.trim() } : {}),
+          ...(form.clear_node_token && !form.node_token.trim() ? { clear_node_token: true } : {}),
+          account_capacity: accountCapacity,
+          hub_default_rooms_enabled: form.hub_default_rooms_enabled,
+          sync_interval_secs: syncInterval,
+          pipeline: {
+            audio_subtitle: {
+              enabled: asr.enabled,
+              provider: asr.provider,
+              base_url: asrBaseUrl,
+              model: asrModel,
+              language,
+              chunk_secs: chunkSecs,
+              skip_silence: asr.skip_silence,
+              max_asr_minutes_per_session: maxAsrMinutes,
+              ffmpeg_path: ffmpegPath,
+              ...(asr.api_key.trim() ? { api_key: asr.api_key.trim() } : {}),
+              ...(asr.clear_api_key && !asr.api_key.trim() ? { clear_api_key: true } : {}),
+            },
+            ai_analysis: {
+              enabled: ai.enabled,
+              base_url: aiBaseUrl,
+              model: aiModel,
+              include_danmaku_context: ai.include_danmaku_context,
+              max_chat_tokens_per_session: maxChatTokens,
+              ...(ai.api_key.trim() ? { api_key: ai.api_key.trim() } : {}),
+              ...(ai.clear_api_key && !ai.api_key.trim() ? { clear_api_key: true } : {}),
+            },
+          },
+        }
+      : null;
+
+  return { errors, request };
+}
+
+export default function Settings({ refreshToken, health }: PageProps) {
+  const toast = useToast();
+  const now = useNow(30_000);
+
+  const [saved, setSaved] = useState<SettingsResponse | null>(null);
+  const [form, setForm] = useState<FormState | null>(null);
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [hubBusy, setHubBusy] = useState<'test' | 'sync' | null>(null);
+  const [hubResult, setHubResult] = useState<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  const languageListId = useId();
+
+  const baseline = useRef<string | null>(null);
+  const dirty = form !== null && baseline.current !== null && snapshot(form) !== baseline.current;
+  // 轮询回调里要读最新的 dirty，用 ref 转一手。
+  const dirtyRef = useRef(dirty);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+
+  /** 用后端返回的设置覆盖表单：密钥输入框清空、打码值与「已配置」标记以服务端为准。 */
+  const applyLoaded = useCallback((next: SettingsResponse) => {
+    const nextForm = toForm(next);
+    baseline.current = snapshot(nextForm);
+    setSaved(next);
+    setForm(nextForm);
+    setErrors({});
+  }, []);
+
+  const load = useCallback(
+    async (silent: boolean): Promise<void> => {
+      // 有未保存的修改时不覆盖用户正在编辑的表单。
+      if (silent && dirtyRef.current) return;
+      if (!silent) setLoadError(null);
+      try {
+        applyLoaded(await api.settings.get());
+        setLoadError(null);
+      } catch (error) {
+        if (!silent) setLoadError(errorMessage(error));
+      }
+    },
+    [applyLoaded],
+  );
+
+  useEffect(() => {
+    void load(false);
+  }, [load]);
+  useRefreshToken(refreshToken, (silent) => load(silent ?? true));
+
+  // 关闭 / 刷新页面前提醒还有没保存的修改。
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
+  function update<K extends keyof FormState>(key: K, value: FormState[K]): void {
+    setForm((prev) => (prev ? { ...prev, [key]: value } : prev));
+  }
+
+  function updateAsr<K extends keyof AsrForm>(key: K, value: AsrForm[K]): void {
+    setForm((prev) => (prev ? { ...prev, asr: { ...prev.asr, [key]: value } } : prev));
+  }
+
+  function updateAi<K extends keyof AiForm>(key: K, value: AiForm[K]): void {
+    setForm((prev) => (prev ? { ...prev, ai: { ...prev.ai, [key]: value } } : prev));
+  }
+
+  function clearError(key: FieldKey): void {
+    setErrors((prev) => {
+      if (prev[key] === undefined) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+
+  async function save(): Promise<void> {
+    if (!form || saving) return;
+    const { errors: found, request } = validate(form);
+    const keys = Object.keys(found) as FieldKey[];
+    if (!request || keys.length > 0) {
+      setErrors(found);
+      toast.error(keys.length > 0 ? `有 ${keys.length} 项填写有误，请检查标红的字段` : '请检查标红的字段');
+      document.getElementById(FIELD_ID[keys[0]])?.focus();
+      return;
+    }
+    setSaving(true);
+    try {
+      applyLoaded(await api.settings.update(request));
+      setSavedAt(Date.now());
+      toast.success('设置已保存');
+    } catch (error) {
+      // 后端的错误信息已经是中文，直接展示。
+      toast.error(errorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** 测试与同步都作用于「已保存」的配置，所以不走表单，直接调接口并把结果留在按钮下方。 */
+  async function runHub(kind: 'test' | 'sync'): Promise<void> {
+    if (hubBusy) return;
+    setHubBusy(kind);
+    setHubResult(null);
+    try {
+      if (kind === 'test') {
+        const result = await api.hub.test();
+        setHubResult({
+          tone: result.ok ? 'ok' : 'danger',
+          text: result.ok ? `${result.message || '连接成功'}（${formatLatency(result.latency_ms)}）` : result.message || '连接失败',
+        });
+      } else {
+        const result = await api.hub.sync();
+        const summary = `${result.message || (result.ok ? '同步完成' : '同步失败')}，共 ${formatNumber(result.synced_count)} 个房间`;
+        setHubResult({ tone: result.ok ? 'ok' : 'danger', text: summary });
+      }
+    } catch (error) {
+      setHubResult({ tone: 'danger', text: errorMessage(error) });
+    } finally {
+      setHubBusy(null);
+    }
+  }
+
+  const hubConfigured = Boolean(saved && (saved.server_url || saved.socket_path));
+  const bothTargets = Boolean(form?.server_url.trim() && form?.socket_path.trim());
+
+  return (
+    <>
+      <PageHeader
+        title="节点与管线设置"
+        description="中心站连接参数决定采集到的批次往哪里上传；扩展采集管线属于阶段二能力，现在可以先配置。"
+        actions={savedAt ? <span className="updated-at">最近保存于 {formatRelative(savedAt, now)}</span> : undefined}
+      />
+
+      {form === null ? (
+        loadError ? (
+          <div className="notice notice--warn" role="alert">
+            <IconAlert size={16} />
+            <span className="notice__text">
+              无法读取节点设置。
+              <span className="notice__detail">{loadError}</span>
+            </span>
+            <button type="button" className="link-btn" onClick={() => void load(false)}>
+              重试
+            </button>
+          </div>
+        ) : (
+          <Card>
+            <div className="settings-loading">
+              <Skeleton width={160} height={16} />
+              <Skeleton width="100%" height={36} />
+              <Skeleton width={240} height={36} />
+              <Skeleton width={160} height={16} />
+            </div>
+          </Card>
+        )
+      ) : (
+        <>
+          <Card className="settings-section">
+            <CardHeader
+              title={
+                <span className="section-title">
+                  <span className="section-title__icon" aria-hidden="true">
+                    <IconLink size={16} />
+                  </span>
+                  中心站连接设置
+                </span>
+              }
+              description="节点把采集到的批次上传到 LiveLoom Web（中心站）。HTTPS 地址与 Unix Socket 二选一；都没填时节点只采集、不上传。"
+              actions={
+                <>
+                  <Button size="sm" icon={<IconZap size={14} />} loading={hubBusy === 'test'} disabled={hubBusy !== null || !hubConfigured} onClick={() => void runHub('test')}>
+                    测试连接
+                  </Button>
+                  <Button size="sm" icon={<IconRefresh size={14} />} loading={hubBusy === 'sync'} disabled={hubBusy !== null || !hubConfigured} onClick={() => void runHub('sync')}>
+                    立即同步
+                  </Button>
+                </>
+              }
+            />
+            {hubResult && (
+              <div className={cn('notice', `notice--${hubResult.tone}`)} role="status">
+                {hubResult.tone === 'ok' ? <IconCheck size={16} /> : <IconAlert size={16} />}
+                <span className="notice__text">{hubResult.text}</span>
+              </div>
+            )}
+            {dirty && hubConfigured && (
+              <p className="section-note">有未保存的修改：「测试连接」与「立即同步」用的是已保存的配置。</p>
+            )}
+
+            <div className="form-grid form-grid--wide">
+              <TextField
+                id={FIELD_ID.server_url}
+                label="中心站 HTTPS 地址"
+                mono
+                value={form.server_url}
+                onChange={(value) => {
+                  update('server_url', value);
+                  clearError('server_url');
+                }}
+                placeholder="https://liveloom.example.com"
+                autoComplete="url"
+                error={errors.server_url}
+                hint="HTTPS 地址；回环地址（127.0.0.1 / localhost）也允许 HTTP。"
+              />
+              <TextField
+                id={FIELD_ID.socket_path}
+                label="Unix Socket 路径"
+                mono
+                value={form.socket_path}
+                onChange={(value) => {
+                  update('socket_path', value);
+                  clearError('socket_path');
+                }}
+                placeholder="/run/liveloom/ingest.sock"
+                error={errors.socket_path}
+                hint={
+                  bothTargets ? (
+                    <span className="text-warn">与 HTTPS 地址同时填写时，以 HTTPS 地址为准。</span>
+                  ) : (
+                    '与 LiveLoom Web 的 API 容器共享卷时使用；Windows 下请留空。'
+                  )
+                }
+              />
+            </div>
+
+            <SecretField
+              id={FIELD_ID.node_token}
+              label="节点令牌"
+              configured={Boolean(saved?.token_configured)}
+              masked={saved?.token_masked ?? null}
+              value={form.node_token}
+              clearing={form.clear_node_token}
+              onChange={(value) => {
+                update('node_token', value);
+                if (value) update('clear_node_token', false);
+              }}
+              onClear={() => update('clear_node_token', true)}
+              onUndoClear={() => update('clear_node_token', false)}
+              placeholder={saved?.token_configured ? '留空保持不变' : 'lln_…'}
+              hint="由 LiveLoom Web 管理员在「采集节点」里签发，等价于环境变量 LIVELOOM_NODE_TOKEN。"
+            />
+
+            <div className="form-grid form-grid--wide">
+              <TextField
+                id={FIELD_ID.account_capacity}
+                label="单账号最大房间数"
+                inputMode="numeric"
+                value={form.account_capacity}
+                onChange={(value) => {
+                  update('account_capacity', value);
+                  clearError('account_capacity');
+                }}
+                error={errors.account_capacity}
+                hint={`每个 B 站账号同时连接的房间上限（${LIMITS.account_capacity[0]}–${LIMITS.account_capacity[1]}）。B 站未公开阈值，社区同类工具常取 2–5。`}
+              />
+              <TextField
+                id={FIELD_ID.sync_interval_secs}
+                label="同步间隔（秒）"
+                inputMode="numeric"
+                value={form.sync_interval_secs}
+                onChange={(value) => {
+                  update('sync_interval_secs', value);
+                  clearError('sync_interval_secs');
+                }}
+                error={errors.sync_interval_secs}
+                hint={`向中心站拉取默认房间的间隔（${LIMITS.sync_interval_secs[0]}–${LIMITS.sync_interval_secs[1]} 秒），默认 60。`}
+              />
+            </div>
+
+            <SwitchRow
+              label="接收中心站默认房间"
+              description="开启后，节点按同步间隔拉取中心站下发的默认房间；在这里删掉的默认房间不会再被同步回来。"
+              checked={form.hub_default_rooms_enabled}
+              onChange={(next) => update('hub_default_rooms_enabled', next)}
+            />
+          </Card>
+
+          <Card className="settings-section">
+            <CardHeader
+              title={
+                <span className="section-title">
+                  <span className="section-title__icon" aria-hidden="true">
+                    <IconSliders size={16} />
+                  </span>
+                  扩展采集管线
+                </span>
+              }
+              description="音频抽取 → 字幕识别 → 字幕与弹幕联合解析。"
+              actions={<Badge tone="violet" outline>阶段二能力</Badge>}
+            />
+            <InfoNotice tone="info">
+              <strong>弹幕与文本采集现在就能用。</strong>音频字幕识别（ASR）与「字幕 + 弹幕」AI 解析将在阶段二开放；下面的参数现在就可以配置并保存，届时无需再填。
+            </InfoNotice>
+
+            <div className="pipeline-grid">
+              <PipelineBlock
+                id="asr"
+                icon={<IconMusic size={16} />}
+                title="音频抽取与字幕识别"
+                tag="ASR"
+                stageNote={form.asr.enabled ? '已开启：阶段二上线后自动生效' : '已关闭'}
+                enabled={form.asr.enabled}
+                onToggle={(next) => updateAsr('enabled', next)}
+              >
+                <div className="field">
+                  <label className="field__label" htmlFor="set-asr-provider">
+                    识别引擎
+                  </label>
+                  <div className="select-wrap">
+                    <select
+                      id="set-asr-provider"
+                      className="input select"
+                      value={form.asr.provider}
+                      onChange={(event) => updateAsr('provider', event.target.value)}
+                    >
+                      {PROVIDERS.map((provider) => (
+                        <option key={provider.value} value={provider.value}>
+                          {provider.label}
+                        </option>
+                      ))}
+                      {!PROVIDERS.some((provider) => provider.value === form.asr.provider) && (
+                        <option value={form.asr.provider}>{form.asr.provider}</option>
+                      )}
+                    </select>
+                    <IconChevronDown size={14} className="select-wrap__arrow" />
+                  </div>
+                  <p className="field__hint">{PROVIDERS.find((provider) => provider.value === form.asr.provider)?.hint}</p>
+                </div>
+
+                <TextField
+                  id={FIELD_ID.asr_base_url}
+                  label="Base URL"
+                  mono
+                  value={form.asr.base_url}
+                  onChange={(value) => {
+                    updateAsr('base_url', value);
+                    clearError('asr_base_url');
+                  }}
+                  placeholder="https://api.openai.com/v1"
+                  autoComplete="url"
+                  error={errors.asr_base_url}
+                />
+                <SecretField
+                  id={FIELD_ID.asr_api_key}
+                  label="API Key"
+                  configured={Boolean(saved?.pipeline.audio_subtitle.api_key_configured)}
+                  masked={null}
+                  value={form.asr.api_key}
+                  clearing={form.asr.clear_api_key}
+                  onChange={(value) => {
+                    updateAsr('api_key', value);
+                    if (value) updateAsr('clear_api_key', false);
+                  }}
+                  onClear={() => updateAsr('clear_api_key', true)}
+                  onUndoClear={() => updateAsr('clear_api_key', false)}
+                  placeholder={saved?.pipeline.audio_subtitle.api_key_configured ? '留空保持不变' : 'sk-…'}
+                />
+                <div className="form-grid">
+                  <TextField
+                    id={FIELD_ID.asr_model}
+                    label="模型名"
+                    mono
+                    value={form.asr.model}
+                    onChange={(value) => {
+                      updateAsr('model', value);
+                      clearError('asr_model');
+                    }}
+                    placeholder="whisper-1"
+                    error={errors.asr_model}
+                  />
+                  <TextField
+                    id={FIELD_ID.asr_language}
+                    label="语言"
+                    mono
+                    value={form.asr.language}
+                    onChange={(value) => {
+                      updateAsr('language', value);
+                      clearError('asr_language');
+                    }}
+                    placeholder="zh"
+                    list={languageListId}
+                    error={errors.asr_language}
+                    hint="音频语言提示，如 zh、en、ja。"
+                    datalist={
+                      <datalist id={languageListId}>
+                        {LANGUAGE_SUGGESTIONS.map((item) => (
+                          <option key={item.value} value={item.value}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </datalist>
+                    }
+                  />
+                </div>
+                <div className="form-grid">
+                  <TextField
+                    id={FIELD_ID.asr_chunk_secs}
+                    label="分片时长（秒）"
+                    inputMode="numeric"
+                    value={form.asr.chunk_secs}
+                    onChange={(value) => {
+                      updateAsr('chunk_secs', value);
+                      clearError('asr_chunk_secs');
+                    }}
+                    error={errors.asr_chunk_secs}
+                    hint={`送转写的每段音频长度（${LIMITS.chunk_secs[0]}–${LIMITS.chunk_secs[1]} 秒）。`}
+                  />
+                  <TextField
+                    id={FIELD_ID.asr_max_minutes}
+                    label="单场最大转写分钟数"
+                    inputMode="numeric"
+                    value={form.asr.max_asr_minutes_per_session}
+                    onChange={(value) => {
+                      updateAsr('max_asr_minutes_per_session', value);
+                      clearError('asr_max_minutes');
+                    }}
+                    error={errors.asr_max_minutes}
+                    hint={`防止忘关的直播把额度烧光（${LIMITS.max_asr_minutes[0]}–${LIMITS.max_asr_minutes[1]}）。`}
+                  />
+                </div>
+                <SwitchRow
+                  label="跳过静音片段"
+                  description="静音分片不送转写，省额度也省时间。"
+                  checked={form.asr.skip_silence}
+                  onChange={(next) => updateAsr('skip_silence', next)}
+                  compact
+                />
+                <TextField
+                  id={FIELD_ID.asr_ffmpeg}
+                  label={
+                    <>
+                      FFmpeg 路径
+                      <FfmpegBadge available={health ? health.ffmpeg_available : null} />
+                    </>
+                  }
+                  mono
+                  value={form.asr.ffmpeg_path}
+                  onChange={(value) => {
+                    updateAsr('ffmpeg_path', value);
+                    clearError('asr_ffmpeg');
+                  }}
+                  placeholder="ffmpeg"
+                  autoComplete="off"
+                  error={errors.asr_ffmpeg}
+                  hint="用于从直播流里抽出音轨。填 ffmpeg 表示从 PATH 查找，也可以填可执行文件的完整路径。"
+                />
+              </PipelineBlock>
+
+              <PipelineBlock
+                id="ai"
+                icon={<IconSparkles size={16} />}
+                title="AI 自动解析"
+                tag="结合字幕与弹幕"
+                stageNote={form.ai.enabled ? '已开启：阶段二上线后自动生效' : '已关闭'}
+                enabled={form.ai.enabled}
+                onToggle={(next) => updateAi('enabled', next)}
+              >
+                <TextField
+                  id={FIELD_ID.ai_base_url}
+                  label="Base URL"
+                  mono
+                  value={form.ai.base_url}
+                  onChange={(value) => {
+                    updateAi('base_url', value);
+                    clearError('ai_base_url');
+                  }}
+                  placeholder="https://api.openai.com/v1"
+                  autoComplete="url"
+                  error={errors.ai_base_url}
+                  hint="OpenAI 兼容的对话补全接口（/chat/completions）。"
+                />
+                <SecretField
+                  id={FIELD_ID.ai_api_key}
+                  label="API Key"
+                  configured={Boolean(saved?.pipeline.ai_analysis.api_key_configured)}
+                  masked={null}
+                  value={form.ai.api_key}
+                  clearing={form.ai.clear_api_key}
+                  onChange={(value) => {
+                    updateAi('api_key', value);
+                    if (value) updateAi('clear_api_key', false);
+                  }}
+                  onClear={() => updateAi('clear_api_key', true)}
+                  onUndoClear={() => updateAi('clear_api_key', false)}
+                  placeholder={saved?.pipeline.ai_analysis.api_key_configured ? '留空保持不变' : 'sk-…'}
+                />
+                <TextField
+                  id={FIELD_ID.ai_model}
+                  label="模型名"
+                  mono
+                  value={form.ai.model}
+                  onChange={(value) => {
+                    updateAi('model', value);
+                    clearError('ai_model');
+                  }}
+                  placeholder="gpt-4o-mini"
+                  error={errors.ai_model}
+                />
+                <SwitchRow
+                  label="联合弹幕上下文"
+                  description="把弹幕作为上下文连同字幕一起送给模型，总结更贴近现场气氛，Token 消耗更高。"
+                  checked={form.ai.include_danmaku_context}
+                  onChange={(next) => updateAi('include_danmaku_context', next)}
+                  compact
+                />
+                <TextField
+                  id={FIELD_ID.ai_max_tokens}
+                  label="单场最大 Token 上限"
+                  inputMode="numeric"
+                  value={form.ai.max_chat_tokens_per_session}
+                  onChange={(value) => {
+                    updateAi('max_chat_tokens_per_session', value);
+                    clearError('ai_max_tokens');
+                  }}
+                  error={errors.ai_max_tokens}
+                  hint={`单场直播最多送给模型的对话量，超出部分截断（${formatNumber(LIMITS.max_chat_tokens[0])}–${formatNumber(LIMITS.max_chat_tokens[1])}）。`}
+                />
+              </PipelineBlock>
+            </div>
+          </Card>
+
+          <div className={cn('save-bar', dirty && 'save-bar--dirty')} role="region" aria-label="保存设置">
+            <span className="save-bar__status">
+              {dirty ? (
+                <>
+                  <IconAlert size={14} />
+                  有未保存的修改
+                </>
+              ) : savedAt ? (
+                <>
+                  <IconCheck size={14} />
+                  已保存 · {formatRelative(savedAt, now)}
+                </>
+              ) : (
+                '与节点当前配置一致'
+              )}
+            </span>
+            <div className="save-bar__actions">
+              <Button variant="ghost" disabled={!dirty || saving} onClick={() => saved && applyLoaded(saved)} icon={<IconRefresh size={16} />}>
+                放弃修改
+              </Button>
+              <Button variant="primary" loading={saving} disabled={!dirty} onClick={() => void save()} icon={<IconCheck size={16} />}>
+                保存设置
+              </Button>
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 表单零件
+// ---------------------------------------------------------------------------
+
+interface TextFieldProps {
+  id: string;
+  label: ReactNode;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  hint?: ReactNode;
+  error?: string;
+  type?: string;
+  inputMode?: 'text' | 'url' | 'numeric';
+  mono?: boolean;
+  autoComplete?: string;
+  /** 输入建议列表的 id，配合 datalist 使用。 */
+  list?: string;
+  /** 渲染在输入框后面的附属节点（目前只有 datalist）。 */
+  datalist?: ReactNode;
+}
+
+function TextField({ id, label, value, onChange, placeholder, hint, error, type = 'text', inputMode, mono, autoComplete, list, datalist }: TextFieldProps) {
+  const hintId = `${id}-hint`;
+  const errorId = `${id}-error`;
+  return (
+    <div className="field">
+      <label className="field__label" htmlFor={id}>
+        {label}
+      </label>
+      <input
+        id={id}
+        type={type}
+        inputMode={inputMode}
+        className={cn('input', mono && 'input--mono', error && 'input--invalid')}
+        value={value}
+        placeholder={placeholder}
+        autoComplete={autoComplete ?? 'off'}
+        spellCheck={false}
+        list={list}
+        onChange={(event) => onChange(event.target.value)}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : hint ? hintId : undefined}
+      />
+      {datalist}
+      {error ? (
+        <p className="field__error" id={errorId} role="alert">
+          {error}
+        </p>
+      ) : hint ? (
+        <p className="field__hint" id={hintId}>
+          {hint}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 密钥输入：后端只返回「是否已配置」和打码值，明文永不回传。
+ * 留空提交 = 保持不变；点「清除」后提交 = 删除；两者互斥。
+ */
+function SecretField({
+  id,
+  label,
+  configured,
+  masked,
+  value,
+  clearing,
+  onChange,
+  onClear,
+  onUndoClear,
+  placeholder,
+  hint,
+}: {
+  id: string;
+  label: string;
+  configured: boolean;
+  masked: string | null;
+  value: string;
+  clearing: boolean;
+  onChange: (value: string) => void;
+  onClear: () => void;
+  onUndoClear: () => void;
+  placeholder?: string;
+  hint?: ReactNode;
+}) {
+  const hintId = `${id}-hint`;
+  const typing = value.trim() !== '';
+  return (
+    <div className={cn('field', 'secret', clearing && !typing && 'secret--clearing')}>
+      <span className="field__label secret__label">
+        <label htmlFor={id}>{label}</label>
+        <Badge tone={clearing && !typing ? 'warn' : configured ? 'ok' : 'muted'} dot>
+          {clearing && !typing ? '保存后清除' : configured ? '已配置' : '未配置'}
+        </Badge>
+        {configured && !clearing && masked && (
+          <code className="code secret__masked" title="已保存值的打码形式">
+            {masked}
+          </code>
+        )}
+      </span>
+      <input
+        id={id}
+        type="password"
+        autoComplete="new-password"
+        spellCheck={false}
+        className="input input--mono"
+        value={value}
+        placeholder={placeholder}
+        onChange={(event) => onChange(event.target.value)}
+        aria-describedby={hintId}
+      />
+      <div className="secret__footer">
+        {hint && (
+          <p className="field__hint" id={hintId}>
+            {hint}
+          </p>
+        )}
+        {configured && !clearing && !typing && (
+          <button type="button" className="link-btn link-btn--danger" onClick={onClear}>
+            清除
+          </button>
+        )}
+        {clearing && !typing && (
+          <button type="button" className="link-btn" onClick={onUndoClear}>
+            撤销清除
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SwitchRow({
+  label,
+  description,
+  checked,
+  onChange,
+  compact = false,
+}: {
+  label: string;
+  description?: ReactNode;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  compact?: boolean;
+}) {
+  return (
+    <div className={cn('switch-row', compact && 'switch-row--compact')}>
+      <span className="switch-row__text">
+        <span className="switch-row__label">{label}</span>
+        {description && <span className="switch-row__description">{description}</span>}
+      </span>
+      <Switch checked={checked} onChange={onChange} label={label} />
+    </div>
+  );
+}
+
+function FfmpegBadge({ available }: { available: boolean | null }) {
+  return (
+    <Badge
+      tone={available ? 'ok' : available === false ? 'warn' : 'muted'}
+      outline
+      title="按节点当前生效的 FFmpeg 路径探测；修改路径并保存后以新路径为准。不影响现阶段的弹幕与文本采集。"
+    >
+      {available ? '本机已检测到' : available === false ? '本机未检测到' : '检测中'}
+    </Badge>
+  );
+}
+
+/** 管线子模块：标题 + 总开关，下面是各自的参数。 */
+function PipelineBlock({
+  id,
+  icon,
+  title,
+  tag,
+  stageNote,
+  enabled,
+  onToggle,
+  children,
+}: {
+  /** 用于 aria 关联的稳定标识。 */
+  id: string;
+  icon: ReactNode;
+  title: string;
+  /** 标题旁边的简短说明，例如 ASR。 */
+  tag: string;
+  stageNote: string;
+  enabled: boolean;
+  onToggle: (next: boolean) => void;
+  children: ReactNode;
+}) {
+  const titleId = `pipeline-${id}`;
+  return (
+    <section className={cn('pipeline-block', enabled && 'pipeline-block--on')} aria-labelledby={titleId}>
+      <header className="pipeline-block__header">
+        <span className="pipeline-block__icon" aria-hidden="true">
+          {icon}
+        </span>
+        <div className="pipeline-block__heading">
+          <h4 className="pipeline-block__title" id={titleId}>
+            {title}
+            <span className="pipeline-block__tag">{tag}</span>
+          </h4>
+          <span className={cn('pipeline-block__note', enabled && 'pipeline-block__note--on')}>{stageNote}</span>
+        </div>
+        <Switch checked={enabled} onChange={onToggle} label={`启用${title}`} />
+      </header>
+      <div className="pipeline-block__body">{children}</div>
+    </section>
+  );
+}

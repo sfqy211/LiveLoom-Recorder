@@ -1,0 +1,417 @@
+/* ==========================================================================
+   base.css — 设计令牌、reset、排版与全局工具类
+   layout.css / components.css / pages.css 都建立在这一层之上。
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   设计令牌（浅色）
+   -------------------------------------------------------------------------- */
+:root {
+  color-scheme: light;
+
+  /* 表面：页面底 → 卡片 → 次级填充 → 三级填充 */
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-2: #f2f4f8;
+  --surface-3: #e7ebf1;
+  --surface-hover: #f7f9fc;
+
+  /* 描边 */
+  --border: #e1e5ec;
+  --border-strong: #c8cfda;
+
+  /* 文字 */
+  --text: #16191f;
+  --text-2: #474f5d;
+  --text-3: #6b7686;
+  --text-on-accent: #ffffff;
+
+  /* 品牌色 */
+  --accent: #2f6fed;
+  --accent-hover: #245fd8;
+  --accent-soft: rgba(47, 111, 237, 0.1);
+  --accent-text: #1c53c4;
+
+  /* 语义色：前景色 + 同色调的浅底 */
+  --ok: #14804a;
+  --ok-soft: rgba(20, 128, 74, 0.11);
+  --warn: #a8500a;
+  --warn-soft: rgba(217, 119, 6, 0.13);
+  --danger: #cf2a33;
+  --danger-soft: rgba(220, 38, 38, 0.09);
+  --info: #0b6c87;
+  --info-soft: rgba(8, 145, 178, 0.11);
+  --violet: #6527c9;
+  --violet-soft: rgba(124, 58, 237, 0.1);
+
+  /* 阴影与几何 */
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-md: 0 8px 28px rgba(16, 24, 40, 0.14), 0 1px 3px rgba(16, 24, 40, 0.06);
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-pill: 999px;
+
+  /* 字体 */
+  --font-sans: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Segoe UI Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+
+  /* 外壳尺寸 */
+  --header-h: 56px;
+  --tabs-h: 44px;
+  --content-max: 1280px;
+
+  /* 焦点环 */
+  --focus: 0 0 0 3px rgba(47, 111, 237, 0.26);
+}
+
+/* 深色：表面变暗、语义色提亮，保证在深底上的对比度 */
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #0e1116;
+  --surface: #161a21;
+  --surface-2: #1c212a;
+  --surface-3: #262d38;
+  --surface-hover: #1a1f28;
+
+  --border: #262d38;
+  --border-strong: #3b4452;
+
+  --text: #e8ebf0;
+  --text-2: #a9b2c0;
+  --text-3: #8b96a6;
+  --text-on-accent: #0a1222;
+
+  --accent: #7aa3f7;
+  --accent-hover: #93b5f9;
+  --accent-soft: rgba(122, 163, 247, 0.17);
+  --accent-text: #9bbdf9;
+
+  --ok: #4ad487;
+  --ok-soft: rgba(74, 212, 135, 0.14);
+  --warn: #f3ad4b;
+  --warn-soft: rgba(243, 173, 75, 0.14);
+  --danger: #f56b73;
+  --danger-soft: rgba(245, 107, 115, 0.14);
+  --info: #46bfdf;
+  --info-soft: rgba(70, 191, 223, 0.14);
+  --violet: #b79cfb;
+  --violet-soft: rgba(183, 156, 251, 0.15);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.4);
+
+  --focus: 0 0 0 3px rgba(122, 163, 247, 0.32);
+}
+
+/* --------------------------------------------------------------------------
+   reset
+   -------------------------------------------------------------------------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+dl,
+dd,
+figure {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+ol,
+ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+img,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+button {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+button:disabled {
+  cursor: not-allowed;
+}
+
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
+}
+
+:focus-visible {
+  outline: none;
+  box-shadow: var(--focus);
+}
+
+::selection {
+  background: var(--accent-soft);
+}
+
+/* 细滚动条（控制台、页签栏） */
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* --------------------------------------------------------------------------
+   工具类
+   -------------------------------------------------------------------------- */
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.93em;
+}
+
+.code {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.code--warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.muted {
+  color: var(--text-3);
+}
+
+.text-warn {
+  color: var(--warn);
+}
+
+.truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot-sep {
+  flex: none;
+  color: var(--text-3);
+  opacity: 0.7;
+}
+
+/* 行内文字链：用在卡片底部的「管理账号」「设置」这类次级操作上 */
+.link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--accent-text);
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.link-btn:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.link-btn--danger {
+  color: var(--danger);
+}
+
+.link-btn:disabled {
+  opacity: 0.5;
+}
+
+/* 方形图标按钮（关闭、删除、刷新） */
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  color: var(--text-3);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.icon-btn--danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
+}
+
+/* 加载圈：跟随文字颜色 */
+.spinner {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: ll-spin 0.7s linear infinite;
+}
+
+.spin {
+  animation: ll-spin 0.7s linear infinite;
+}
+
+/* --------------------------------------------------------------------------
+   动画
+   -------------------------------------------------------------------------- */
+@keyframes ll-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ll-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ll-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 状态点的呼吸涟漪：用于「进行中」 */
+@keyframes ll-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent);
+  }
+  50% {
+    opacity: 0.65;
+    box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 0%, transparent);
+  }
+}
+
+@keyframes ll-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes ll-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes ll-row-flash {
+  0%,
+  30% {
+    background-color: var(--accent-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+/* 新内容淡入，避免轮询刷新时文字「跳」出来 */
+@keyframes ll-page-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
