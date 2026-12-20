@@ -75,7 +75,14 @@ try {
     if ($iscc) {
         $env:LIVELOOM_VERSION = $Version
         & $iscc (Join-Path $PSScriptRoot "liveloom-recorder.iss")
-        Write-Host "已生成 Windows 安装包，输出目录：$outDir" -ForegroundColor Green
+        if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup 编译失败（ISCC 退出码 $LASTEXITCODE）"
+        }
+        $setupPath = Join-Path $outDir "LiveLoom-Recorder-$Version-windows-x64-setup.exe"
+        if (-not (Test-Path -LiteralPath $setupPath)) {
+            throw "未生成 Windows 安装包：$setupPath"
+        }
+        Write-Host "已生成 Windows 安装包：$setupPath" -ForegroundColor Green
     } else {
         Write-Warning "未检测到 Inno Setup 6 (ISCC.exe)，已跳过 Setup.exe 编译；便携 ZIP 已生成。"
     }

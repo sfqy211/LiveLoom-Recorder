@@ -9,6 +9,7 @@
 #define MyAppPublisher "LiveLoom"
 #define MyAppURL "https://github.com/sfqy211/LiveLoom-Recorder"
 #define MyAppExeName "liveloom-recorder.exe"
+#define MyLanguageFile AddBackslash(SourcePath) + "ChineseSimplified.isl"
 
 [Setup]
 AppId={{8D5C2B41-7F0E-4A6B-9E2F-3B14C7A9D102}
@@ -34,7 +35,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "{#MyLanguageFile}"
 
 [Tasks]
 Name: "autostart"; Description: "开机自动后台启动（静默常驻托盘，浏览器访问控制台）"; GroupDescription: "启动选项:"
