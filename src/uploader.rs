@@ -1,23 +1,33 @@
-//! 上传：把本地 outbox 里的弹幕批次补传给中心站。
+//! 上传：把本地 outbox 里的数据补传给中心站。
 //!
 //! 先落盘再上传：网络中断时数据留在本地，恢复后自动补传。上传器只做
 //! 「取一批、发一批、记结果」三件事，每一件都只在一瞬间持有数据库锁——
 //! 等中心站响应的时候锁是放开的，中心站再慢也不会卡住房间的录制。
 //!
+//! outbox 里有三类数据，各有各的接口，永远不混着发：
+//!
+//! - 弹幕批次（Stage 1）→ `POST /api/v1/batches`
+//! - 字幕批次（Stage 2）→ `POST /api/v1/subtitles`
+//! - AI 分析报告（Stage 2）→ `POST /api/v1/analyses`
+//!
+//! 每一轮按上面的顺序把三类都过一遍。某一类出问题（接口 5xx、老版本中心站
+//! 没有这个接口）只影响它自己：其余两类照常上传，否则一个还没上线的接口
+//! 就能把弹幕批次一起堵在本地。
+//!
 //! 中心站怎么拒绝，这里就怎么记：
 //!
 //! - 2xx：已送达，从待发队列移走（本地归档保留）；
-//! - 401：节点令牌被拒。批次留在队列里，停下等人处理令牌；
+//! - 401：节点令牌被拒。数据留在队列里，停下等人处理令牌；
 //! - 400 / 409 / 410 / 413 / 422：载荷有问题，重发多少次都一样。标记为「已拒绝」
 //!   留在本地归档，不再重试；
-//! - 其它状态码与网络错误：批次留在队列里，下一轮重发。
+//! - 其它状态码与网络错误：数据留在队列里，下一轮重发。
 
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Client, StatusCode, Url};
 use tracing::warn;
 
 use crate::hub::HubEndpoint;
-use crate::pipeline::Secret;
+use crate::pipeline::{OutboxKind, Secret};
 use crate::store::{RuntimeSettings, SharedStore};
 
 const MISSING_TOKEN: &str = "set LIVELOOM_NODE_TOKEN to the credential issued for this node";
@@ -25,13 +35,20 @@ const MISSING_TOKEN: &str = "set LIVELOOM_NODE_TOKEN to the credential issued fo
 /// 中心站明确表示「这批数据不收」的状态码。
 const REJECTED_STATUSES: [u16; 5] = [400, 409, 410, 413, 422];
 
-/// 只上传弹幕批次（[`crate::pipeline::OutboxKind::Batch`]）的客户端。
-///
-/// 字幕批次与 AI 报告在 Stage 2 会有各自的上传路径。
+/// 每一轮补传检查的顺序：先发 Stage 1 的弹幕批次，再发 Stage 2 的两类产物。
+const OUTBOX_KINDS: [OutboxKind; 3] = [
+    OutboxKind::Batch,
+    OutboxKind::SubtitleBatch,
+    OutboxKind::AiAnalysis,
+];
+
+/// 上传 outbox 里全部三类数据的客户端：弹幕批次、字幕批次、AI 分析报告。
 #[derive(Clone)]
 pub struct Uploader {
     client: Client,
-    url: Url,
+    batches: Url,
+    subtitles: Url,
+    analyses: Url,
     token: Secret,
 }
 
@@ -39,7 +56,9 @@ impl std::fmt::Debug for Uploader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // 手写 Debug：令牌只以打码形式出现。
         f.debug_struct("Uploader")
-            .field("url", &self.url)
+            .field("batches", &self.batches)
+            .field("subtitles", &self.subtitles)
+            .field("analyses", &self.analyses)
             .field("token", &self.token)
             .finish()
     }
@@ -70,24 +89,45 @@ impl Uploader {
         );
         Ok(Self {
             client: endpoint.client()?,
-            url: endpoint.batches_url(),
+            batches: endpoint.batches_url(),
+            subtitles: endpoint.subtitles_url(),
+            analyses: endpoint.analyses_url(),
             token: Secret::from_raw(token),
         })
     }
 
-    /// 批次上传地址。
+    /// 弹幕批次上传地址。
     pub fn batches_url(&self) -> &Url {
-        &self.url
+        &self.batches
+    }
+
+    /// 字幕批次上传地址（Stage 2）。
+    pub fn subtitles_url(&self) -> Url {
+        self.subtitles.clone()
+    }
+
+    /// AI 分析报告上传地址（Stage 2）。
+    pub fn analyses_url(&self) -> Url {
+        self.analyses.clone()
+    }
+
+    fn url_for(&self, kind: OutboxKind) -> &Url {
+        match kind {
+            OutboxKind::Batch => &self.batches,
+            OutboxKind::SubtitleBatch => &self.subtitles,
+            OutboxKind::AiAnalysis => &self.analyses,
+        }
     }
 
     fn bearer(&self) -> &str {
         self.token.expose().unwrap_or("")
     }
 
-    /// 把 outbox 里能发的批次都发一遍，返回送达的批数。
+    /// 把 outbox 里能发的数据都发一遍，返回送达的条数。
     ///
-    /// 失败时在途标记会被清掉、错误写进 `recorder_status.upload_error`：
-    /// 批次留在队列里等下一轮，不会因为一次失败就永远取不走。
+    /// 三类数据都会过一遍。失败时在途标记会被清掉、错误写进
+    /// `recorder_status.upload_error`：数据留在队列里等下一轮，不会因为一次失败
+    /// 就永远取不走。
     pub async fn flush(&self, store: &SharedStore) -> Result<usize> {
         let result = self.send_batches(store).await;
         if let Err(error) = &result {
@@ -98,18 +138,50 @@ impl Uploader {
         result
     }
 
+    /// 依次过完三类数据。
+    ///
+    /// 某一类中途失败不打断其余两类；全部过完后，先报连接/鉴权类的失败，
+    /// 再报「有载荷被拒」。两条都不成立才算成功。
     async fn send_batches(&self, store: &SharedStore) -> Result<usize> {
         let mut sent = 0;
         let mut rejected = 0;
+        let mut failure = None;
+        for kind in OUTBOX_KINDS {
+            if let Err(error) = self.send_kind(store, kind, &mut sent, &mut rejected).await {
+                // 只记第一个：它最接近用户需要处理的那个原因。
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        ensure!(
+            rejected == 0,
+            "{rejected} rejected batches retained locally"
+        );
+        Ok(sent)
+    }
+
+    /// 把某一类数据取空。
+    ///
+    /// 取数据只在 [`crate::store::Store::next_batch_of_kind`] 这一刻持锁；
+    /// 发送时不持锁，inflight 标记保证同一条不会被并发的上传器重复取走。
+    async fn send_kind(
+        &self,
+        store: &SharedStore,
+        kind: OutboxKind,
+        sent: &mut usize,
+        rejected: &mut usize,
+    ) -> Result<()> {
+        let url = self.url_for(kind);
+        let noun = noun_for(kind);
         loop {
-            // 取批次：只在 next_batch 这一刻持锁。
-            let Some((id, body)) = store.with(|store| store.next_batch())? else {
+            let Some((id, body)) = store.with(|store| store.next_batch_of_kind(kind))? else {
                 break;
             };
-            // 发送：不持锁。inflight 标记保证这一批不会被并发的上传器重复取走。
             let status = self
                 .client
-                .post(self.url.clone())
+                .post(url.clone())
                 .bearer_auth(self.bearer())
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
@@ -119,23 +191,28 @@ impl Uploader {
                 .status();
             // 记结果：再持一次锁。
             if status.is_success() {
-                store.with(|store| store.acknowledged(&id))?;
-                sent += 1;
+                store.with(|store| store.acknowledged_of_kind(&id, kind))?;
+                *sent += 1;
             } else if status == StatusCode::UNAUTHORIZED {
-                bail!("Node credential rejected (401). Batch {id} retained for retry");
+                bail!("Node credential rejected (401). {noun} {id} retained for retry");
             } else if REJECTED_STATUSES.contains(&status.as_u16()) {
                 store.with(|store| store.rejected(&id, status.as_u16()))?;
-                warn!("batch {id} rejected ({status}); retained in local archive");
-                rejected += 1;
+                warn!("{noun} {id} rejected ({status}); retained in local archive");
+                *rejected += 1;
             } else {
-                bail!("batch {id} upload returned {status}; retained for retry");
+                bail!("{noun} {id} upload returned {status}; retained for retry");
             }
         }
-        ensure!(
-            rejected == 0,
-            "{rejected} rejected batches retained locally"
-        );
-        Ok(sent)
+        Ok(())
+    }
+}
+
+/// 错误信息里对一条 outbox 数据的叫法。
+fn noun_for(kind: OutboxKind) -> &'static str {
+    match kind {
+        OutboxKind::Batch => "Batch",
+        OutboxKind::SubtitleBatch => "Subtitle batch",
+        OutboxKind::AiAnalysis => "AI report",
     }
 }
 
@@ -368,5 +445,292 @@ mod tests {
         assert!(error.downcast_ref::<reqwest::Error>().is_some());
         // 在途标记已清掉，批次等下一轮。
         assert!(store.with(|store| store.next_batch()).unwrap().is_some());
+    }
+
+    /// 三类数据各有各的接口，都挂在同一个基地址下。
+    #[test]
+    fn stage2_upload_urls_derive_from_the_endpoint() {
+        let uploader = Uploader::from_settings(&settings("http://127.0.0.1:8080", "lln_token"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            uploader.subtitles_url().as_str(),
+            "http://127.0.0.1:8080/api/v1/subtitles"
+        );
+        assert_eq!(
+            uploader.analyses_url().as_str(),
+            "http://127.0.0.1:8080/api/v1/analyses"
+        );
+        // 中心站挂在反向代理子路径下时，三个接口都带上基路径。
+        let proxied = Uploader::from_settings(&settings("http://127.0.0.1:8080/liveloom", "lln"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            proxied.batches_url().as_str(),
+            "http://127.0.0.1:8080/liveloom/api/v1/batches"
+        );
+        assert_eq!(
+            proxied.subtitles_url().as_str(),
+            "http://127.0.0.1:8080/liveloom/api/v1/subtitles"
+        );
+        assert_eq!(
+            proxied.analyses_url().as_str(),
+            "http://127.0.0.1:8080/liveloom/api/v1/analyses"
+        );
+    }
+
+    fn subtitle_batch() -> crate::pipeline::SubtitleBatch {
+        crate::pipeline::SubtitleBatch {
+            protocol_version: liveloom_contract::PROTOCOL_VERSION,
+            batch_id: uuid::Uuid::parse_str("9a1c0e7b-2d4f-4a8e-9b6c-3f5e7d9a1b2c").unwrap(),
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: 1_800_000_000_000,
+            window_start_ms: 1_800_000_000_000,
+            window_end_ms: 1_800_000_060_000,
+            segments: vec![crate::pipeline::SubtitleSegment::new(
+                1_800_000_000_500,
+                1_800_000_003_000,
+                "大家好",
+            )],
+        }
+    }
+
+    fn analysis_report() -> crate::pipeline::AiAnalysisReport {
+        crate::pipeline::AiAnalysisReport {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            live_start_ms: 1_800_000_000_000,
+            window_start_ms: 1_800_000_000_000,
+            window_end_ms: 1_800_000_600_000,
+            provider: "openai_compatible".into(),
+            model: "gpt-4o-mini".into(),
+            generated_at_ms: 1_800_000_601_000,
+            summary: "聊了今天的排位赛".into(),
+            highlights: vec![],
+            topics: vec!["游戏".into()],
+            keywords: vec!["排位".into()],
+            danmaku_context_included: true,
+            chat_tokens_used: 12_000,
+        }
+    }
+
+    /// 三类数据都在队列里的本地库：一条弹幕、一批字幕、一份 AI 报告。
+    /// 返回的 tempdir 要活过整个测试。
+    fn store_with_all_kinds() -> (tempfile::TempDir, SharedStore) {
+        let (dir, store) = store_with_events(1);
+        store
+            .with(|store| {
+                store.enqueue_subtitle_batch(&subtitle_batch())?;
+                store.enqueue_ai_analysis(&analysis_report())?;
+                Ok(())
+            })
+            .unwrap();
+        (dir, store)
+    }
+
+    fn paths(seen: &[(String, String, String)]) -> Vec<&str> {
+        seen.iter().map(|(path, _, _)| path.as_str()).collect()
+    }
+
+    /// 三类数据各发各的接口，都带节点令牌，送达后各自标记为已发送。
+    #[tokio::test]
+    async fn each_kind_is_posted_to_its_own_endpoint_and_marked_sent() {
+        let (base, seen, server) = mock_hub(StatusCode::OK).await;
+        let uploader = Uploader::from_settings(&settings(&base, "lln_token"))
+            .unwrap()
+            .unwrap();
+        let (_dir, store) = store_with_all_kinds();
+
+        assert_eq!(uploader.flush(&store).await.unwrap(), 3);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                paths(&seen),
+                ["/api/v1/batches", "/api/v1/subtitles", "/api/v1/analyses"]
+            );
+            // 三次请求带的都是节点令牌。
+            assert!(seen
+                .iter()
+                .all(|(_, authorization, _)| authorization == "Bearer lln_token"));
+            // 正文原样送达：能按各自的类型解析回同一个载荷。
+            let batch: liveloom_contract::Batch = serde_json::from_str(&seen[0].2).unwrap();
+            assert_eq!(batch.events.len(), 1);
+            let subtitles: crate::pipeline::SubtitleBatch =
+                serde_json::from_str(&seen[1].2).unwrap();
+            assert_eq!(subtitles, subtitle_batch());
+            let report: crate::pipeline::AiAnalysisReport =
+                serde_json::from_str(&seen[2].2).unwrap();
+            assert_eq!(report, analysis_report());
+        }
+
+        let status = store.with(|store| store.status()).unwrap();
+        assert_eq!(status["sent_batches"], 3);
+        assert_eq!(status["pending_batches"], 0);
+        assert_eq!(status["sent_subtitle_batches"], 1);
+        assert_eq!(status["sent_ai_reports"], 1);
+        assert!(status["upload_error"].is_null());
+
+        // 都发完了：下一轮无事可做，也不会再发请求。
+        assert_eq!(uploader.flush(&store).await.unwrap(), 0);
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        server.abort();
+    }
+
+    /// 假的中心站：状态码由请求路径决定，并记下 (路径, Authorization, 正文)。
+    async fn mock_hub_by_path<F>(
+        status_for: F,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, String, String)>>>,
+        JoinHandle<()>,
+    )
+    where
+        F: Fn(&str) -> StatusCode + Send + Sync + 'static,
+    {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        // axum 的 handler 必须可克隆：把按路径分发的闭包放进 Arc。
+        let status_for = Arc::new(status_for);
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| async move {
+                let authorization = headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let path = uri.path().to_string();
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), authorization, body));
+                status_for(&path).into_response()
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                panic!("mock hub failed: {error}");
+            }
+        });
+        (base, seen, server)
+    }
+
+    /// 某个接口出问题只影响它自己那一类数据：其余两类照常上传。
+    #[tokio::test]
+    async fn a_failing_stage2_endpoint_does_not_block_the_other_kinds() {
+        // 老版本中心站没有字幕接口：/api/v1/subtitles 回 404，其它接口正常。
+        let (base, seen, server) = mock_hub_by_path(|path| {
+            if path == "/api/v1/subtitles" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        let uploader = Uploader::from_settings(&settings(&base, "lln_token"))
+            .unwrap()
+            .unwrap();
+        let (_dir, store) = store_with_all_kinds();
+
+        let error = uploader.flush(&store).await.unwrap_err().to_string();
+        assert!(error.contains("404"), "{error}");
+        assert!(error.contains("Subtitle batch"), "{error}");
+        // 三类都试过了；弹幕批次和 AI 报告已送达。
+        assert_eq!(
+            paths(&seen.lock().unwrap()),
+            ["/api/v1/batches", "/api/v1/subtitles", "/api/v1/analyses"]
+        );
+        let status = store.with(|store| store.status()).unwrap();
+        assert_eq!(status["sent_batches"], 2);
+        assert_eq!(status["sent_subtitle_batches"], 0);
+        assert_eq!(status["sent_ai_reports"], 1);
+        // 字幕批次留在队列里等下一轮，在途标记已放开，能重新取走。
+        assert_eq!(status["pending_subtitle_batches"], 1);
+        assert!(status["upload_error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("404")));
+        assert!(store
+            .with(|store| store.next_batch_of_kind(OutboxKind::SubtitleBatch))
+            .unwrap()
+            .is_some());
+        server.abort();
+    }
+
+    /// Stage 2 的载荷被中心站判定为不可收：标记为已拒绝、留在本地归档，不再重试。
+    #[tokio::test]
+    async fn rejected_stage2_payloads_are_kept_locally_and_not_retried() {
+        let (base, _, server) = mock_hub_by_path(|path| {
+            if path == "/api/v1/analyses" {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        let uploader = Uploader::from_settings(&settings(&base, "lln_token"))
+            .unwrap()
+            .unwrap();
+        let (_dir, store) = store_with_all_kinds();
+
+        let error = uploader.flush(&store).await.unwrap_err().to_string();
+        assert!(
+            error.contains("rejected batches retained locally"),
+            "{error}"
+        );
+        let status = store.with(|store| store.status()).unwrap();
+        assert_eq!(status["rejected_ai_reports"], 1);
+        assert_eq!(status["pending_ai_reports"], 0);
+        assert_eq!(status["sent_batches"], 2);
+        assert_eq!(status["rejected_batches"], 1);
+        assert_eq!(
+            store
+                .with(|store| store.next_batch_of_kind(OutboxKind::AiAnalysis))
+                .unwrap(),
+            None
+        );
+        server.abort();
+    }
+
+    /// 字幕接口上的令牌被拒或服务端出错：字幕批次原样留在队列里等重发。
+    #[tokio::test]
+    async fn stage2_kinds_survive_rejected_tokens_and_server_errors() {
+        for status_code in [StatusCode::UNAUTHORIZED, StatusCode::BAD_GATEWAY] {
+            let (base, _, server) = mock_hub_by_path(move |path| {
+                if path.starts_with("/api/v1/subtitles") || path.starts_with("/api/v1/analyses") {
+                    status_code
+                } else {
+                    StatusCode::OK
+                }
+            })
+            .await;
+            let uploader = Uploader::from_settings(&settings(&base, "lln_token"))
+                .unwrap()
+                .unwrap();
+            let (_dir, store) = store_with_all_kinds();
+
+            let error = uploader.flush(&store).await.unwrap_err().to_string();
+            // 错误里带着状态码（401 是专门的令牌被拒文案，其余是原始状态行）。
+            let code = status_code.as_u16().to_string();
+            assert!(error.contains(&code), "{error}");
+            let status = store.with(|store| store.status()).unwrap();
+            // 弹幕批次不受影响；两类 Stage 2 数据都还在队列里。
+            assert_eq!(status["sent_batches"], 1);
+            assert_eq!(status["pending_subtitle_batches"], 1);
+            assert_eq!(status["pending_ai_reports"], 1);
+            // 在途标记已清：下一轮两类都能重新取走重发。
+            assert!(store
+                .with(|store| store.next_batch_of_kind(OutboxKind::SubtitleBatch))
+                .unwrap()
+                .is_some());
+            assert!(store
+                .with(|store| store.next_batch_of_kind(OutboxKind::AiAnalysis))
+                .unwrap()
+                .is_some());
+            server.abort();
+        }
     }
 }

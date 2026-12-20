@@ -30,6 +30,10 @@ const HEALTH_PATH: &str = "health";
 const ROOMS_PATH: &str = "api/v1/node/rooms";
 /// 弹幕批次上传路径。
 const BATCHES_PATH: &str = "api/v1/batches";
+/// 字幕批次上传路径（Stage 2）。
+const SUBTITLES_PATH: &str = "api/v1/subtitles";
+/// AI 分析报告上传路径（Stage 2）。
+const ANALYSES_PATH: &str = "api/v1/analyses";
 
 /// 所有对中心站请求共用的客户端基础配置。
 ///
@@ -138,6 +142,16 @@ impl HubEndpoint {
     /// 弹幕批次上传地址。
     pub fn batches_url(&self) -> Url {
         self.url(BATCHES_PATH)
+    }
+
+    /// 字幕批次上传地址（Stage 2）。
+    pub fn subtitles_url(&self) -> Url {
+        self.url(SUBTITLES_PATH)
+    }
+
+    /// AI 分析报告上传地址（Stage 2）。
+    pub fn analyses_url(&self) -> Url {
+        self.url(ANALYSES_PATH)
     }
 
     /// 用于展示的端点描述。
@@ -595,6 +609,30 @@ mod tests {
         // 末尾有没有斜杠是同一个地址。
         let bare = HubEndpoint::server("https://example.com/liveloom").unwrap();
         assert_eq!(bare, endpoint);
+    }
+
+    /// Stage 2 的两类产物各有各的接口，和弹幕批次一样挂在基地址下。
+    #[test]
+    fn stage2_upload_urls_keep_the_base_path_of_reverse_proxies() {
+        let endpoint = HubEndpoint::server("https://example.com/liveloom/").unwrap();
+        assert_eq!(
+            endpoint.subtitles_url().as_str(),
+            "https://example.com/liveloom/api/v1/subtitles"
+        );
+        assert_eq!(
+            endpoint.analyses_url().as_str(),
+            "https://example.com/liveloom/api/v1/analyses"
+        );
+        // 根地址下部署：路径同样带前导斜杠。
+        let root = HubEndpoint::server("http://127.0.0.1:9000").unwrap();
+        assert_eq!(
+            root.subtitles_url().as_str(),
+            "http://127.0.0.1:9000/api/v1/subtitles"
+        );
+        assert_eq!(
+            root.analyses_url().as_str(),
+            "http://127.0.0.1:9000/api/v1/analyses"
+        );
     }
 
     #[test]

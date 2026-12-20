@@ -1,7 +1,10 @@
 use crate::capture::Room;
-use crate::pipeline::{OutboxKind, PipelineConfig, Secret, StoredPipeline};
+use crate::pipeline::{
+    AiAnalysisReport, OutboxKind, PipelineConfig, RoomPipelineStatus, Secret, StoredPipeline,
+    SubtitleBatch,
+};
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use liveloom_contract::Batch;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -102,6 +105,11 @@ impl Store {
              -- 否则删掉的账号一重启又回来了。
              CREATE TABLE IF NOT EXISTS account_tombstones (
                 uid INTEGER PRIMARY KEY, removed_at_ms INTEGER NOT NULL
+             );
+             -- Stage 2 流水线在每个房间的状态快照（转写进度、token 用量、最近一次出错）。
+             -- 控制台展示用；重启后读回来，不用从零开始猜。
+             CREATE TABLE IF NOT EXISTS pipeline_status (
+                room TEXT PRIMARY KEY, status TEXT NOT NULL
              );",
         )?;
         // 老库的 outbox 没有 inflight / kind 列。SQLite 不支持 ADD COLUMN IF NOT EXISTS，
@@ -220,14 +228,21 @@ impl Store {
     /// 只取 [`OutboxKind::Batch`]：字幕批次、AI 报告各有各的上传接口，
     /// 不能混进这里发到 `/api/v1/batches`。
     pub fn next_batch(&mut self) -> Result<Option<(String, String)>> {
-        self.next_batch_of(OutboxKind::Batch)
+        self.next_batch_of_kind(OutboxKind::Batch)
+    }
+
+    /// [`Self::next_batch_of_kind`] 最初的命名，保留给已有调用方。
+    pub fn next_batch_of(&mut self, kind: OutboxKind) -> Result<Option<(String, String)>> {
+        self.next_batch_of_kind(kind)
     }
 
     /// 取下一批指定类型的待发数据。
     ///
     /// 只有弹幕批次会从 observations 现场打包；其它类型（字幕、AI 报告）由
-    /// 各自的流水线整件入队（见 [`Self::enqueue`]），这里只负责重发。
-    pub fn next_batch_of(&mut self, kind: OutboxKind) -> Result<Option<(String, String)>> {
+    /// 各自的流水线整件入队（见 [`Self::enqueue_subtitle_batch`] /
+    /// [`Self::enqueue_ai_analysis`]），这里只负责按先来后到取走并标为在途。
+    /// 各类型互不串台：取字幕不会碰 observations，取弹幕批次也取不到字幕。
+    pub fn next_batch_of_kind(&mut self, kind: OutboxKind) -> Result<Option<(String, String)>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -338,11 +353,39 @@ impl Store {
             kind != OutboxKind::Batch,
             "danmaku batches are built by next_batch, use record() instead"
         );
+        self.insert_outbox(kind, id, body.to_string()).map(|_| ())
+    }
+
+    /// 把一批字幕整件入队，返回 outbox 行 id（就是 `batch_id`）。
+    ///
+    /// 先自检再入队：中心站会拒绝时间不合法或夹带凭据的载荷，在本地拦下来
+    /// 才不会让 outbox 里堆满永远发不出去的行。
+    pub fn enqueue_subtitle_batch(&self, batch: &SubtitleBatch) -> Result<String> {
+        batch.validate().map_err(anyhow::Error::msg)?;
+        let id = batch.batch_id.to_string();
+        self.insert_outbox(
+            OutboxKind::SubtitleBatch,
+            &id,
+            serde_json::to_string(batch)?,
+        )
+    }
+
+    /// 把一份 AI 分析报告整件入队，返回新生成的 outbox 行 id。
+    pub fn enqueue_ai_analysis(&self, report: &AiAnalysisReport) -> Result<String> {
+        report.validate().map_err(anyhow::Error::msg)?;
+        self.insert_outbox(
+            OutboxKind::AiAnalysis,
+            &Uuid::new_v4().to_string(),
+            serde_json::to_string(report)?,
+        )
+    }
+
+    fn insert_outbox(&self, kind: OutboxKind, id: &str, body: String) -> Result<String> {
         self.0.execute(
             "INSERT INTO outbox(id,body,inflight,kind) VALUES(?1,?2,0,?3)",
             params![id, body, kind.as_str()],
         )?;
-        Ok(())
+        Ok(id.to_string())
     }
 
     /// 某条 outbox 记录的类型；记录不存在或类型未知时为 `None`。
@@ -354,48 +397,73 @@ impl Store {
         Ok(raw.as_deref().and_then(OutboxKind::parse))
     }
 
+    /// 标记一条 outbox 数据已送达。
+    ///
+    /// 只有**弹幕批次**送达才意味着「场次汇总已经上报过」、需要清掉已发的汇总。
+    /// 字幕批次和 AI 报告的载荷里同样有 `room_id`，要是照着它去清汇总，还没
+    /// 随弹幕批次发出去的在线人数采样会被提前抹掉。所以类型一律取自 outbox
+    /// 行本身，调用方说对说错都不要紧。
     pub fn acknowledged(&mut self, id: &str) -> Result<()> {
+        let kind = self.outbox_kind(id)?.unwrap_or(OutboxKind::Batch);
+        self.acknowledge(id, kind)
+    }
+
+    /// 标记指定类型的一条 outbox 数据已送达。
+    ///
+    /// 类型对不上说明调用方取错了行：报错，而不是将错就错地按另一种类型收尾。
+    pub fn acknowledged_of_kind(&mut self, id: &str, kind: OutboxKind) -> Result<()> {
+        match self.outbox_kind(id)? {
+            Some(stored) if stored == kind => {}
+            Some(stored) => bail!("outbox entry {id} is a {stored}, not a {kind}"),
+            None => bail!("outbox entry {id} does not exist"),
+        }
+        self.acknowledge(id, kind)
+    }
+
+    fn acknowledge(&mut self, id: &str, kind: OutboxKind) -> Result<()> {
         let tx = self.0.transaction()?;
-        // 取出这一批属于哪个房间，用于清掉已上报的汇总。
-        // summary 若每批都原样带上，服务端会把同一份在线采样重复插入
-        // （ll_online_samples 用 seq 主键，所以不会撞主键，只会越堆越多）。
-        let room: Option<String> = tx
-            .query_row("SELECT body FROM outbox WHERE id=?1", [id], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
-            .and_then(|body| {
-                body.get("room_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            });
-        tx.execute("UPDATE outbox SET sent=1, inflight=0 WHERE id=?1", [id])?;
-        if let Some(room) = room {
-            // 只清「已经上报过」的部分：watched/likes 是累计值，下一批带上更新的
-            // 值即可；online 是时间序列，已发送的采样点不必再发一次。
-            // SQLite 没有 jsonb_set，用 serde 改完再写回。
-            let raw: Option<String> = tx
-                .query_row(
-                    "SELECT summary FROM session_summary WHERE room=?1",
-                    [&room],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(raw) = raw {
-                if let Ok(mut summary) =
-                    serde_json::from_str::<liveloom_contract::SessionSummary>(&raw)
-                {
-                    summary.watched = None;
-                    summary.likes = None;
-                    summary.online.clear();
-                    tx.execute(
-                        "UPDATE session_summary SET summary=?2 WHERE room=?1",
-                        params![room, serde_json::to_string(&summary)?],
-                    )?;
+        if kind == OutboxKind::Batch {
+            // 取出这一批属于哪个房间，用于清掉已上报的汇总。
+            // summary 若每批都原样带上，服务端会把同一份在线采样重复插入
+            // （ll_online_samples 用 seq 主键，所以不会撞主键，只会越堆越多）。
+            let room: Option<String> = tx
+                .query_row("SELECT body FROM outbox WHERE id=?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+                .and_then(|body| {
+                    body.get("room_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                });
+            if let Some(room) = room {
+                // 只清「已经上报过」的部分：watched/likes 是累计值，下一批带上更新的
+                // 值即可；online 是时间序列，已发送的采样点不必再发一次。
+                // SQLite 没有 jsonb_set，用 serde 改完再写回。
+                let raw: Option<String> = tx
+                    .query_row(
+                        "SELECT summary FROM session_summary WHERE room=?1",
+                        [&room],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(raw) = raw {
+                    if let Ok(mut summary) =
+                        serde_json::from_str::<liveloom_contract::SessionSummary>(&raw)
+                    {
+                        summary.watched = None;
+                        summary.likes = None;
+                        summary.online.clear();
+                        tx.execute(
+                            "UPDATE session_summary SET summary=?2 WHERE room=?1",
+                            params![room, serde_json::to_string(&summary)?],
+                        )?;
+                    }
                 }
             }
         }
+        tx.execute("UPDATE outbox SET sent=1, inflight=0 WHERE id=?1", [id])?;
         tx.execute(
             "UPDATE recorder_status SET last_upload_ms=?1, upload_error=NULL WHERE singleton=1",
             [chrono::Utc::now().timestamp_millis()],
@@ -430,9 +498,22 @@ impl Store {
     }
 
     /// 清掉所有在途标记。上传循环异常退出时调用，让批次能重新取走。
+    /// 不分类型：弹幕批次、字幕批次、AI 报告一起放开。
     pub fn release_inflight(&self) -> Result<()> {
         self.0
             .execute("UPDATE outbox SET inflight=0 WHERE sent=0", [])?;
+        Ok(())
+    }
+
+    /// 只清掉某一种类型数据的在途标记。
+    ///
+    /// 某个上传接口中途失败时用：那一类数据留到下一轮重发，其它类型的在途
+    /// 数据不受影响（它们可能正由另一个上传器发送）。
+    pub fn release_inflight_of_kind(&self, kind: OutboxKind) -> Result<()> {
+        self.0.execute(
+            "UPDATE outbox SET inflight=0 WHERE sent=0 AND kind=?1",
+            [kind.as_str()],
+        )?;
         Ok(())
     }
 
@@ -454,6 +535,7 @@ impl Store {
         Ok(serde_json::json!({
             "queued_observations": count("SELECT COUNT(*) FROM observations WHERE held=0")?,
             "unresolved_observations": count("SELECT COUNT(*) FROM observations WHERE held=1")?,
+            // 下面三个计数不分类型：弹幕批次、字幕批次、AI 报告都在 outbox 里排队。
             "pending_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0")?,
             "rejected_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0")?,
             "sent_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1")?,
@@ -461,7 +543,77 @@ impl Store {
             "rooms": self.capture_statuses()?,
             "last_upload_ms": last_upload_ms,
             "upload_error": upload_error,
+            // Stage 2：按类型拆开的计数，字段名沿用「batches / reports」的习惯叫法。
+            "pending_subtitle_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=0 AND kind='subtitle_batch'")?,
+            "rejected_subtitle_batches": count("SELECT COUNT(*) FROM outbox WHERE sent<0 AND kind='subtitle_batch'")?,
+            "sent_subtitle_batches": count("SELECT COUNT(*) FROM outbox WHERE sent=1 AND kind='subtitle_batch'")?,
+            "pending_ai_reports": count("SELECT COUNT(*) FROM outbox WHERE sent=0 AND kind='ai_analysis'")?,
+            "rejected_ai_reports": count("SELECT COUNT(*) FROM outbox WHERE sent<0 AND kind='ai_analysis'")?,
+            "sent_ai_reports": count("SELECT COUNT(*) FROM outbox WHERE sent=1 AND kind='ai_analysis'")?,
+            "pipeline_rooms": self.list_pipeline_statuses()?,
         }))
+    }
+
+    // -----------------------------------------------------------------
+    // Stage 2 流水线状态
+    // -----------------------------------------------------------------
+
+    /// 写入某个房间的流水线状态，整份覆盖。
+    pub fn save_pipeline_status(&self, room: &str, status: &RoomPipelineStatus) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO pipeline_status(room,status) VALUES(?1,?2)
+             ON CONFLICT(room) DO UPDATE SET status=excluded.status",
+            params![room, serde_json::to_string(status)?],
+        )?;
+        Ok(())
+    }
+
+    /// 删除某个房间的流水线状态（删除房间时调用）。
+    pub fn delete_pipeline_status(&self, room: &str) -> Result<()> {
+        self.0
+            .execute("DELETE FROM pipeline_status WHERE room=?1", [room])?;
+        Ok(())
+    }
+
+    /// 某个房间的流水线状态；没记录过就是 `None`。
+    pub fn load_pipeline_status(&self, room: &str) -> Result<Option<RoomPipelineStatus>> {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT status FROM pipeline_status WHERE room=?1",
+                [room],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        // 解析不了的行当作没有：状态只是快照，下一次写入就会覆盖它，
+        // 不该让一行坏数据把整个状态接口拖垮。
+        Ok(parse_pipeline_status(room, &raw))
+    }
+
+    /// 所有房间的流水线状态，按房间号排序。
+    ///
+    /// 解析不了的行（比如更新的节点版本写下、这一版读不懂的字段组合）直接跳过：
+    /// 状态是随时会被重写的快照，为它让 `/status` 整个报错不值得。
+    pub fn list_pipeline_statuses(&self) -> Result<Vec<RoomPipelineStatus>> {
+        let mut statuses = Vec::new();
+        {
+            let mut query = self
+                .0
+                .prepare("SELECT room, status FROM pipeline_status ORDER BY room")?;
+            let rows = query.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (room, raw) = row?;
+                if let Some(status) = parse_pipeline_status(&room, &raw) {
+                    statuses.push(status);
+                }
+            }
+        }
+        Ok(statuses)
     }
 
     /// 每个房间一份采集状态（带 `room_id`），按房间号排序。
@@ -1002,6 +1154,22 @@ fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// 把 `pipeline_status` 里的一行解析成状态；解析不了时记一条日志并返回 `None`。
+///
+/// 房间号以表的主键为准：状态里的 `room_id` 缺失或对不上时用主键补上。
+fn parse_pipeline_status(room: &str, raw: &str) -> Option<RoomPipelineStatus> {
+    match serde_json::from_str::<RoomPipelineStatus>(raw) {
+        Ok(mut status) => {
+            status.room_id = room.to_string();
+            Some(status)
+        }
+        Err(error) => {
+            tracing::warn!(room, %error, "流水线状态无法解析，已忽略");
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,6 +1799,312 @@ mod tests {
         // status 里的批次计数不分类型：它们都在排队等上传。
         let status = store.status()?;
         assert_eq!(status["pending_batches"], 2);
+        Ok(())
+    }
+
+    fn subtitle_batch() -> crate::pipeline::SubtitleBatch {
+        crate::pipeline::SubtitleBatch {
+            protocol_version: liveloom_contract::PROTOCOL_VERSION,
+            batch_id: Uuid::parse_str("3f2a1c4e-8b7d-4e6f-9a0b-1c2d3e4f5a6b").unwrap(),
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: 1_800_000_000_000,
+            window_start_ms: 1_800_000_000_000,
+            window_end_ms: 1_800_000_060_000,
+            segments: vec![crate::pipeline::SubtitleSegment::new(
+                1_800_000_000_500,
+                1_800_000_003_000,
+                "大家好",
+            )],
+        }
+    }
+
+    fn analysis_report() -> crate::pipeline::AiAnalysisReport {
+        crate::pipeline::AiAnalysisReport {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            live_start_ms: 1_800_000_000_000,
+            window_start_ms: 1_800_000_000_000,
+            window_end_ms: 1_800_000_600_000,
+            provider: "openai_compatible".into(),
+            model: "gpt-4o-mini".into(),
+            generated_at_ms: 1_800_000_601_000,
+            summary: "聊了今天的排位赛".into(),
+            highlights: vec![],
+            topics: vec!["游戏".into()],
+            keywords: vec!["排位".into()],
+            danmaku_context_included: true,
+            chat_tokens_used: 12_000,
+        }
+    }
+
+    /// 字幕批次与 AI 报告整件入队：先自检，再按类型各自排队、各自取走。
+    #[test]
+    fn subtitle_batches_and_reports_are_validated_before_queuing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+
+        // 自检不过的不入队：中心站反正会拒，留在 outbox 里只会越堆越多。
+        let mut invalid = subtitle_batch();
+        invalid.segments.clear();
+        let id = invalid.batch_id.to_string();
+        assert!(store.enqueue_subtitle_batch(&invalid).is_err());
+        assert_eq!(store.outbox_kind(&id)?, None);
+        let mut invalid = analysis_report();
+        invalid.streamer_uid.clear();
+        assert!(store.enqueue_ai_analysis(&invalid).is_err());
+
+        // 合法的整件入队：字幕批次的行 id 就是 batch_id。
+        let batch = subtitle_batch();
+        let subtitle_id = store.enqueue_subtitle_batch(&batch)?;
+        assert_eq!(subtitle_id, batch.batch_id.to_string());
+        assert_eq!(
+            store.outbox_kind(&subtitle_id)?,
+            Some(OutboxKind::SubtitleBatch)
+        );
+        let report_id = store.enqueue_ai_analysis(&analysis_report())?;
+        assert!(
+            Uuid::parse_str(&report_id).is_ok(),
+            "报告行 id 是新生成的 UUID"
+        );
+        assert_eq!(store.outbox_kind(&report_id)?, Some(OutboxKind::AiAnalysis));
+
+        // 弹幕队列取不到它们：没有 observations 可打包，也没有待重发的弹幕批次。
+        assert_eq!(store.next_batch()?, None);
+
+        // 取走时原样取回：正文能解析回同一个载荷。
+        let (id, subtitle_body) = store
+            .next_batch_of_kind(OutboxKind::SubtitleBatch)?
+            .context("subtitle batch")?;
+        assert_eq!(id, subtitle_id);
+        assert_eq!(
+            serde_json::from_str::<crate::pipeline::SubtitleBatch>(&subtitle_body)?,
+            batch
+        );
+        let (id, report_body) = store
+            .next_batch_of_kind(OutboxKind::AiAnalysis)?
+            .context("ai report")?;
+        assert_eq!(id, report_id);
+        assert_eq!(
+            serde_json::from_str::<crate::pipeline::AiAnalysisReport>(&report_body)?,
+            analysis_report()
+        );
+        // 两行都在途：不能重复取走。
+        assert_eq!(store.next_batch_of_kind(OutboxKind::SubtitleBatch)?, None);
+        assert_eq!(store.next_batch_of_kind(OutboxKind::AiAnalysis)?, None);
+
+        // 只放开字幕的在途标记：字幕可以再取，AI 报告仍在途。
+        store.release_inflight_of_kind(OutboxKind::SubtitleBatch)?;
+        assert_eq!(
+            store.next_batch_of_kind(OutboxKind::SubtitleBatch)?,
+            Some((subtitle_id.clone(), subtitle_body))
+        );
+        assert_eq!(store.next_batch_of_kind(OutboxKind::AiAnalysis)?, None);
+        // 全部放开（上传循环异常退出后的恢复路径）不分类型。
+        store.release_inflight()?;
+        assert_eq!(
+            store.next_batch_of_kind(OutboxKind::AiAnalysis)?,
+            Some((report_id, report_body))
+        );
+        Ok(())
+    }
+
+    /// 只有弹幕批次送达才清场次汇总：字幕批次、AI 报告里也有 room_id，
+    /// 照着它清会把还没发出去的在线人数采样提前抹掉。
+    #[test]
+    fn acknowledging_stage2_kinds_leaves_the_session_summary_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let summary = liveloom_contract::SessionSummary {
+            watched: Some(4_000),
+            likes: Some(300),
+            online: vec![liveloom_contract::OnlineSample {
+                at_ms: 1_800_000_100_000,
+                online: 5000,
+                count: 1084,
+            }],
+            room_changes: vec![],
+        };
+        store.save_summary("1001", &summary)?;
+
+        // 字幕批次入队、取走、按老接口（不带类型）确认送达。
+        let subtitle_id = store.enqueue_subtitle_batch(&subtitle_batch())?;
+        let (id, _) = store
+            .next_batch_of_kind(OutboxKind::SubtitleBatch)?
+            .context("subtitle batch")?;
+        assert_eq!(id, subtitle_id);
+        store.acknowledged(&id)?;
+        let row: i64 = store
+            .0
+            .query_row("SELECT sent FROM outbox WHERE id=?1", [&id], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(row, 1);
+        // 汇原样还在：它只随弹幕批次上报。
+        assert_eq!(store.summary("1001")?, summary);
+
+        // 确认送达可以重复（比如重发成功后又收到一次回执）。
+        store.acknowledged_of_kind(&subtitle_id, OutboxKind::SubtitleBatch)?;
+        // 类型对不上：报错，而不是把别的类型的数据顺手标成已送达。
+        assert!(store
+            .acknowledged_of_kind(&subtitle_id, OutboxKind::AiAnalysis)
+            .is_err());
+        assert!(store
+            .acknowledged_of_kind("no-such-entry", OutboxKind::SubtitleBatch)
+            .is_err());
+
+        // 弹幕批次送达后才清「已经上报过」的部分。
+        let room = Room {
+            room_id: "1001".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "标题".into(),
+            live_start_ms: Some(1_800_000_000_000),
+            cover_url: None,
+            avatar_url: None,
+            guild: None,
+        };
+        store.record(&room, false, Item::Event(event(7_300_000_000_001, "弹幕")))?;
+        let (id, _) = store.next_batch()?.context("danmaku batch")?;
+        store.acknowledged(&id)?;
+        let cleared = store.summary("1001")?;
+        assert_eq!(cleared.watched, None);
+        assert_eq!(cleared.likes, None);
+        assert!(cleared.online.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_status_is_persisted_per_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        // 没记录过：没有状态，状态接口里是空表。
+        assert_eq!(store.load_pipeline_status("1001")?, None);
+        assert!(store.list_pipeline_statuses()?.is_empty());
+        assert_eq!(store.status()?["pipeline_rooms"], json!([]));
+
+        let mut analyzing = RoomPipelineStatus::new("1002");
+        analyzing.audio_subtitle_active = true;
+        analyzing.stage = crate::pipeline::PipelineStageState::Analyzing;
+        analyzing.chat_tokens_used = 12_345;
+        analyzing.last_chunk_at_ms = Some(1_800_000_060_000);
+        analyzing.last_error = Some("转写超时".into());
+        let idle = RoomPipelineStatus::new("1001");
+        store.save_pipeline_status("1002", &analyzing)?;
+        store.save_pipeline_status("1001", &idle)?;
+
+        assert_eq!(store.load_pipeline_status("1002")?, Some(analyzing.clone()));
+        // 按房间号排序，不按写入顺序。
+        assert_eq!(
+            store.list_pipeline_statuses()?,
+            vec![idle.clone(), analyzing.clone()]
+        );
+        let status = store.status()?;
+        assert_eq!(status["pipeline_rooms"][0]["room_id"], "1001");
+        assert_eq!(status["pipeline_rooms"][0]["stage"], "idle");
+        assert_eq!(status["pipeline_rooms"][1]["stage"], "analyzing");
+        assert_eq!(status["pipeline_rooms"][1]["chat_tokens_used"], 12_345);
+        assert_eq!(status["pipeline_rooms"][1]["last_error"], "转写超时");
+
+        // 整份覆盖：上一次的错误不会残留。
+        let mut recovered = analyzing.clone();
+        recovered.stage = crate::pipeline::PipelineStageState::CapturingAudio;
+        recovered.last_error = None;
+        store.save_pipeline_status("1002", &recovered)?;
+        assert_eq!(store.load_pipeline_status("1002")?, Some(recovered.clone()));
+
+        // 重启后还在。
+        let reopened = Store::open(dir.path())?;
+        assert_eq!(reopened.list_pipeline_statuses()?, vec![idle, recovered]);
+
+        // 读不懂的行（更新的节点版本写下的）直接跳过，不让整个状态接口报错。
+        reopened.0.execute(
+            "INSERT INTO pipeline_status(room,status) VALUES('1003', '{\"stage\": \"??\"}')",
+            [],
+        )?;
+        assert_eq!(reopened.load_pipeline_status("1003")?, None);
+        let rooms = reopened.list_pipeline_statuses()?;
+        assert_eq!(
+            rooms
+                .iter()
+                .map(|room| room.room_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1001", "1002"]
+        );
+        assert!(reopened.status()?["pipeline_rooms"].is_array());
+        Ok(())
+    }
+
+    /// 状态接口里 Stage 2 的计数按类型分开；不分类型的老计数把它们都算在内。
+    #[test]
+    fn status_reports_stage2_counters_by_kind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let subtitle_id = store.enqueue_subtitle_batch(&subtitle_batch())?;
+        let first = store.enqueue_ai_analysis(&analysis_report())?;
+        let _second = store.enqueue_ai_analysis(&analysis_report())?;
+
+        let baseline = store.status()?;
+        assert_eq!(baseline["pending_subtitle_batches"], 1);
+        assert_eq!(baseline["pending_ai_reports"], 2);
+        for key in [
+            "rejected_subtitle_batches",
+            "sent_subtitle_batches",
+            "rejected_ai_reports",
+            "sent_ai_reports",
+        ] {
+            assert_eq!(baseline[key], 0, "{key}");
+        }
+        // 老字段的行为不变：不分类型，三行都在排队。
+        assert_eq!(baseline["pending_batches"], 3);
+
+        // 一份报告送达、字幕批次被拒。
+        let (id, _) = store
+            .next_batch_of_kind(OutboxKind::AiAnalysis)?
+            .context("ai report")?;
+        assert_eq!(id, first);
+        store.acknowledged_of_kind(&id, OutboxKind::AiAnalysis)?;
+        let (id, _) = store
+            .next_batch_of_kind(OutboxKind::SubtitleBatch)?
+            .context("subtitle batch")?;
+        assert_eq!(id, subtitle_id);
+        store.rejected(&id, 422)?;
+
+        let status = store.status()?;
+        assert_eq!(status["sent_ai_reports"], 1);
+        assert_eq!(status["pending_ai_reports"], 1);
+        assert_eq!(status["rejected_subtitle_batches"], 1);
+        assert_eq!(status["pending_subtitle_batches"], 0);
+        assert_eq!(status["pending_batches"], 1);
+        assert_eq!(status["rejected_batches"], 1);
+        assert_eq!(status["sent_batches"], 1);
+        Ok(())
+    }
+
+    /// 早于 Stage 2 的库里没有 pipeline_status 表：打开时补上。
+    #[test]
+    fn old_database_without_pipeline_status_table_is_migrated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = Connection::open(dir.path().join("archive.sqlite3"))?;
+        legacy.execute_batch(
+            "CREATE TABLE outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);",
+        )?;
+        drop(legacy);
+
+        let store = Store::open(dir.path())?;
+        let exists: i64 = store.0.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pipeline_status'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(exists, 1);
+        let status = RoomPipelineStatus::new("1001");
+        store.save_pipeline_status("1001", &status)?;
+        assert_eq!(store.load_pipeline_status("1001")?, Some(status));
+        // 幂等：重复打开不会再建一遍。
+        assert!(Store::open(dir.path()).is_ok());
         Ok(())
     }
 

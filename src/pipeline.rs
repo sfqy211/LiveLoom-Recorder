@@ -10,6 +10,15 @@
 //!    凭据自检 [`validate_artifact`]。中心站会拒绝任何夹带凭据的载荷，
 //!    在本地拦下来才不会让 outbox 里堆满永远发不出去的批次。
 //!
+//! Stage 2 的引擎本身在 [`crate::asr`]（转写、切块）与 [`crate::analyzer`]
+//! （字幕 + 弹幕分析）里；这里还放着它们之间交换的数据与运行时状态：
+//!
+//! 4. **字幕批次**：[`SubtitleBatch`]，一段窗口里的 [`SubtitleSegment`] 整件入队。
+//! 5. **分析输入**：[`DanmakuContextItem`]，采集端留给 AI 分析的轻量弹幕上下文。
+//!    定义在这个契约模块里，`crate::analyzer` 再导出，采集端与分析器都只依赖它。
+//! 6. **运行时状态**：[`PipelineStageState`] / [`RoomPipelineStatus`]，控制台展示用，
+//!    落在 `pipeline_status` 表里。
+//!
 //! 密钥一律用 [`Secret`] 包装。它**不实现** `Serialize`，`Debug` 输出打码：
 //! 哪天有人顺手把配置结构体直接塞进 API 响应，编译器会先报错，而不是把
 //! `api_key` 原样发到浏览器里。
@@ -651,6 +660,104 @@ impl AiAnalysisReport {
     }
 }
 
+/// 一批字幕分段：一个房间在一段时间窗口里的转写结果，整件入队、整件上传。
+///
+/// 与弹幕批次（`liveloom_contract::Batch`）平行的 Stage 2 产物，走自己的接口
+/// `POST /api/v1/subtitles`。`batch_id` 同时是 outbox 里的行 id；时间一律 Unix
+/// 毫秒，与场次时间轴对齐。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleBatch {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
+    pub batch_id: uuid::Uuid,
+    pub room_id: String,
+    pub streamer_uid: String,
+    pub streamer_name: String,
+    pub title: String,
+    /// 场次锚点：B 站 `live_time`，Unix 毫秒。中心站用它和主播 UID 算 session_id。
+    pub live_start_ms: i64,
+    /// 这批字幕覆盖的时间窗口，Unix 毫秒。
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub segments: Vec<SubtitleSegment>,
+}
+
+impl SubtitleBatch {
+    /// 入队前的自检：协议版本不超前、场次身份齐全、时间合法、分段逐条过关、不带凭据。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.protocol_version > liveloom_contract::PROTOCOL_VERSION {
+            return Err(format!(
+                "subtitle batch protocol_version {} is newer than the supported {}",
+                self.protocol_version,
+                liveloom_contract::PROTOCOL_VERSION
+            ));
+        }
+        if self.room_id.trim().is_empty() || self.streamer_uid.trim().is_empty() {
+            return Err("subtitle batch needs room_id and streamer_uid".to_string());
+        }
+        let times = [
+            ("live_start_ms", self.live_start_ms),
+            ("window_start_ms", self.window_start_ms),
+            ("window_end_ms", self.window_end_ms),
+        ];
+        for (name, value) in times.iter() {
+            if !danmaku_kit::timeline::is_valid_unix_millis(*value) {
+                return Err(format!(
+                    "subtitle batch {name} {value} is not a valid Unix millisecond timestamp"
+                ));
+            }
+        }
+        if self.window_end_ms <= self.window_start_ms {
+            return Err(
+                "subtitle batch window_end_ms must be greater than window_start_ms".to_string(),
+            );
+        }
+        if self.segments.is_empty() {
+            return Err("subtitle batch needs at least one segment".to_string());
+        }
+        for (index, segment) in self.segments.iter().enumerate() {
+            segment
+                .validate()
+                .map_err(|error| format!("subtitle segment {index}: {error}"))?;
+        }
+        validate_artifact(self)
+    }
+}
+
+fn default_protocol_version() -> u32 {
+    liveloom_contract::PROTOCOL_VERSION
+}
+
+/// 送给 AI 分析的一条弹幕上下文。
+///
+/// 分析器不直接碰 `danmaku_kit::DanmakuEvent`：归档事件字段很多，绝大多数对
+/// 「观众在说什么」没有帮助，逐条序列化只会白白占掉 token。采集端在事件入库时
+/// 顺手转成这个轻量结构，存进内存里的环形缓冲
+/// [`crate::capture::RecentDanmaku`]，分析窗口时再按时间取出来。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanmakuContextItem {
+    /// 事件时间，Unix 毫秒，与字幕、场次在同一时间轴上。
+    pub timestamp_ms: i64,
+    /// 事件类型：`danmaku` / `superChat` / `gift` / `guard` …
+    pub kind: String,
+    pub username: String,
+    pub content: String,
+}
+
+impl From<&danmaku_kit::DanmakuEvent> for DanmakuContextItem {
+    fn from(event: &danmaku_kit::DanmakuEvent) -> Self {
+        Self {
+            // 共享事件的时间是 Unix 秒；不在合理区间（比如 0）时记 0，
+            // 它自然落不进任何分析窗口。
+            timestamp_ms: danmaku_kit::timeline::secs_to_millis(event.timestamp as i64)
+                .unwrap_or_default(),
+            kind: event.event_type.clone(),
+            username: event.username.clone(),
+            content: event.content.clone(),
+        }
+    }
+}
+
 /// 载荷里绝不允许出现的键名（全部小写比较）。
 const CREDENTIAL_KEYS: [&str; 13] = [
     "cookie",
@@ -703,6 +810,126 @@ pub fn validate_artifact<T: Serialize + ?Sized>(artifact: &T) -> Result<(), Stri
 }
 
 // ---------------------------------------------------------------------------
+// Stage 2 运行时状态
+// ---------------------------------------------------------------------------
+
+/// 某个房间的流水线此刻在做什么。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineStageState {
+    /// 没有在跑音频转字幕或 AI 分析。
+    #[default]
+    Idle,
+    /// ffmpeg 正在抓取一段音频。
+    CapturingAudio,
+    /// 音频已送去转写，在等结果。
+    Transcribing,
+    /// 正在调用对话模型做分析。
+    Analyzing,
+    /// 上一轮出错了，原因在 [`RoomPipelineStatus::last_error`]。
+    Error,
+}
+
+impl PipelineStageState {
+    /// 落盘与接口里用的名字。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::CapturingAudio => "capturing_audio",
+            Self::Transcribing => "transcribing",
+            Self::Analyzing => "analyzing",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for PipelineStageState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个房间的流水线状态快照：控制台展示用，也落进 `pipeline_status` 表，
+/// 重启后不用从零开始猜。
+///
+/// 所有字段都带 `default`：旧版本节点写下的行缺字段时照常读回。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomPipelineStatus {
+    pub room_id: String,
+    /// 这个房间的音频转字幕是否在跑（综合全局开关与房间覆盖）。
+    #[serde(default)]
+    pub audio_subtitle_active: bool,
+    /// 这个房间的 AI 分析是否在跑。
+    #[serde(default)]
+    pub ai_analysis_active: bool,
+    #[serde(default)]
+    pub stage: PipelineStageState,
+    /// 处理过的音频分片数（含跳过静音的）。
+    #[serde(default)]
+    pub chunks_processed: u64,
+    /// 因静音而没送转写的分片数。
+    #[serde(default)]
+    pub chunks_skipped_silence: u64,
+    /// 本场已送转写的音频时长，单位分钟（向上取整），对照 `max_asr_minutes_per_session`。
+    #[serde(default)]
+    pub asr_minutes_used: u64,
+    /// 产出的字幕分段总数。
+    #[serde(default)]
+    pub subtitles_produced: u64,
+    /// 本场对话模型已用掉的 token，对照 `max_chat_tokens_per_session`。
+    #[serde(default)]
+    pub chat_tokens_used: u64,
+    /// 产出的 AI 报告数。
+    #[serde(default)]
+    pub reports_produced: u64,
+    #[serde(default)]
+    pub last_chunk_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_analysis_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// 当前计数所属场次的开播锚点（Unix 毫秒）。换场时据此清零计数。
+    #[serde(default)]
+    pub session_anchor_ms: Option<i64>,
+}
+
+impl RoomPipelineStatus {
+    /// 全零起步的空闲状态。
+    pub fn new(room_id: impl Into<String>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            audio_subtitle_active: false,
+            ai_analysis_active: false,
+            stage: PipelineStageState::Idle,
+            chunks_processed: 0,
+            chunks_skipped_silence: 0,
+            asr_minutes_used: 0,
+            subtitles_produced: 0,
+            chat_tokens_used: 0,
+            reports_produced: 0,
+            last_chunk_at_ms: None,
+            last_analysis_at_ms: None,
+            last_error: None,
+            session_anchor_ms: None,
+        }
+    }
+
+    /// 若开播锚点变了（换了一场直播），清空本场累计计数。
+    pub fn reset_for_session_if_needed(&mut self, live_start_ms: i64) {
+        if self.session_anchor_ms == Some(live_start_ms) {
+            return;
+        }
+        let room_id = self.room_id.clone();
+        let audio_subtitle_active = self.audio_subtitle_active;
+        let ai_analysis_active = self.ai_analysis_active;
+        *self = Self::new(room_id);
+        self.audio_subtitle_active = audio_subtitle_active;
+        self.ai_analysis_active = ai_analysis_active;
+        self.session_anchor_ms = Some(live_start_ms);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ffmpeg 探测
 // ---------------------------------------------------------------------------
 
@@ -728,6 +955,28 @@ pub fn detect_ffmpeg(ffmpeg_path: &str) -> bool {
         Some(executable) => run_version_probe(executable),
         None => false,
     }
+}
+
+/// 找出 ffmpeg 可执行文件在哪里，规则与 [`detect_ffmpeg`] 相同，但既不执行它、
+/// 也不返回「可不可用」：真正要起进程时用这个，拿到的是可以直接交给
+/// `Command::new` 的路径。
+///
+/// - 显式路径（绝对路径，或带目录的相对路径）：文件存在才算找到，Windows 上
+///   允许省略 `.exe`；
+/// - 单独一个程序名：只在 `PATH` 的各个目录里找，不交给操作系统解析
+///   （见 [`resolve_on_path`]），所以不会被当前目录里的同名程序顶掉。
+pub fn resolve_ffmpeg(ffmpeg_path: &str) -> Option<PathBuf> {
+    let candidate = ffmpeg_path.trim();
+    let candidate = if candidate.is_empty() {
+        "ffmpeg"
+    } else {
+        candidate
+    };
+    let path = Path::new(candidate);
+    if path.is_absolute() || path.components().count() > 1 {
+        return locate_explicit(path);
+    }
+    resolve_on_path(candidate)
 }
 
 /// 显式路径：文件存在即可，Windows 上允许省略 `.exe`。
@@ -1059,5 +1308,172 @@ mod tests {
         assert_eq!(resolve_on_path("liveloom-no-such-program-7f3a"), None);
         // 带分隔符的名字不属于「PATH 上的程序名」。
         assert_eq!(resolve_on_path("src/cargo"), None);
+    }
+
+    fn subtitle_batch() -> SubtitleBatch {
+        SubtitleBatch {
+            protocol_version: liveloom_contract::PROTOCOL_VERSION,
+            batch_id: uuid::Uuid::parse_str("0b6f9d3e-6d1e-4a9a-9c0f-2f4b5c6d7e8f").unwrap(),
+            room_id: "527206".into(),
+            streamer_uid: "42".into(),
+            streamer_name: "主播".into(),
+            title: "离线验收直播".into(),
+            live_start_ms: 1_800_000_000_000,
+            window_start_ms: 1_800_000_000_000,
+            window_end_ms: 1_800_000_060_000,
+            segments: vec![
+                SubtitleSegment::new(1_800_000_000_500, 1_800_000_003_000, "大家好"),
+                SubtitleSegment::new(1_800_000_020_000, 1_800_000_023_500, "今天聊聊排位"),
+            ],
+        }
+    }
+
+    #[test]
+    fn subtitle_batches_round_trip_and_validate() {
+        let original = subtitle_batch();
+        assert!(original.validate().is_ok());
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: SubtitleBatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, original);
+
+        // 协议版本缺省为当前版本：旧节点不带这个字段。
+        let mut value = serde_json::to_value(&original).unwrap();
+        value.as_object_mut().unwrap().remove("protocol_version");
+        let legacy: SubtitleBatch = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.protocol_version, liveloom_contract::PROTOCOL_VERSION);
+
+        // 比节点更新的协议版本不往中心站发：中心站只会拒掉。
+        let mut newer = subtitle_batch();
+        newer.protocol_version = liveloom_contract::PROTOCOL_VERSION + 1;
+        assert!(newer.validate().unwrap_err().contains("protocol_version"));
+
+        let mut broken = subtitle_batch();
+        broken.streamer_uid.clear();
+        assert!(broken.validate().unwrap_err().contains("streamer_uid"));
+        let mut broken = subtitle_batch();
+        broken.window_end_ms = broken.window_start_ms;
+        assert!(broken.validate().unwrap_err().contains("window_end_ms"));
+        let mut broken = subtitle_batch();
+        broken.live_start_ms = 5;
+        assert!(broken.validate().unwrap_err().contains("live_start_ms"));
+        // 没有分段不算一批字幕。
+        let mut broken = subtitle_batch();
+        broken.segments.clear();
+        assert!(broken.validate().is_err());
+        // 坏分段的序号出现在错误里，排查时不用逐条猜。
+        let mut broken = subtitle_batch();
+        broken.segments[1].end_ms = broken.segments[1].start_ms;
+        let error = broken.validate().unwrap_err();
+        assert!(error.contains("segment 1"), "{error}");
+    }
+
+    /// 凭据自检只看键名：字幕正文里出现「token」「API key」之类的字样不该被误伤。
+    #[test]
+    fn subtitle_batch_validation_does_not_trip_on_credential_like_text() {
+        let mut batch = subtitle_batch();
+        batch.segments[0].speaker = Some("主播".into());
+        batch.segments[0].confidence = Some(0.5);
+        batch.segments[0].language = Some("zh".into());
+        batch.segments[0].text = "把 API key 填到 token 框里就行".into();
+        assert!(batch.validate().is_ok());
+        // 可选字段越界时由分段自己的自检拦下，错误里带分段序号。
+        batch.segments[0].confidence = Some(1.2);
+        assert!(batch.validate().unwrap_err().contains("segment 0"));
+    }
+
+    /// 分析用的弹幕上下文由共享事件派生：时间是毫秒，其余字段原样带过来。
+    #[test]
+    fn danmaku_context_items_derive_from_shared_events() {
+        let command = json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [0, 1, 25, 16777215, 1_800_000_061_234i64, 7_300_000_000_001i64, 0, "",
+                 0, 0, 0, "", 0, {}, {}],
+                "第一条弹幕",
+                [9001, "测试观众"]
+            ]
+        });
+        let event = danmaku_kit::protocol::parse_danmaku_events(&command, 1001)
+            .into_iter()
+            .next()
+            .expect("danmaku event");
+        let item = DanmakuContextItem::from(&event);
+        assert_eq!(item.timestamp_ms, 1_800_000_061_000);
+        assert_eq!(item.kind, "danmaku");
+        assert_eq!(item.username, "测试观众");
+        assert_eq!(item.content, "第一条弹幕");
+        // 轻量结构序列化后只有这四个字段。
+        let value = serde_json::to_value(&item).unwrap();
+        assert_eq!(value.as_object().unwrap().len(), 4);
+
+        // 时间为 0（缺时间）的事件记 0 毫秒，不会混进任何窗口。
+        let mut untimed = event.clone();
+        untimed.timestamp = 0;
+        assert_eq!(DanmakuContextItem::from(&untimed).timestamp_ms, 0);
+    }
+
+    #[test]
+    fn pipeline_status_round_trips_and_names_its_stages() {
+        for (stage, name) in [
+            (PipelineStageState::Idle, "idle"),
+            (PipelineStageState::CapturingAudio, "capturing_audio"),
+            (PipelineStageState::Transcribing, "transcribing"),
+            (PipelineStageState::Analyzing, "analyzing"),
+            (PipelineStageState::Error, "error"),
+        ] {
+            assert_eq!(stage.to_string(), name);
+            assert_eq!(serde_json::to_value(stage).unwrap(), json!(name));
+            let restored: PipelineStageState = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(restored, stage);
+        }
+        assert_eq!(PipelineStageState::default(), PipelineStageState::Idle);
+
+        let mut status = RoomPipelineStatus::new("527206");
+        assert_eq!(status.stage, PipelineStageState::Idle);
+        status.audio_subtitle_active = true;
+        status.ai_analysis_active = true;
+        status.stage = PipelineStageState::Analyzing;
+        status.chunks_processed = 7;
+        status.chunks_skipped_silence = 2;
+        status.asr_minutes_used = 5;
+        status.subtitles_produced = 41;
+        status.chat_tokens_used = 12_000;
+        status.reports_produced = 1;
+        status.last_chunk_at_ms = Some(1_800_000_060_000);
+        status.last_analysis_at_ms = Some(1_800_000_061_000);
+        status.last_error = None;
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RoomPipelineStatus>(&json).unwrap(),
+            status
+        );
+        // 旧版本节点写下的行只有 room_id：其余字段读回默认值，而不是解析失败。
+        let partial: RoomPipelineStatus = serde_json::from_str(r#"{"room_id":"1"}"#).unwrap();
+        assert_eq!(partial, RoomPipelineStatus::new("1"));
+    }
+
+    /// 解析与探测用同一套规则：这里只找路径，不执行。
+    #[test]
+    fn resolving_ffmpeg_follows_the_same_rules_as_detection() {
+        // 不存在的显式路径：找不到。
+        assert_eq!(
+            resolve_ffmpeg("C:/definitely/not/here/ffmpeg.exe"),
+            None,
+            "missing explicit path"
+        );
+        assert_eq!(resolve_ffmpeg("/definitely/not/here/ffmpeg"), None);
+        // 显式路径只看文件在不在：本文件存在，所以算找到，且不执行它。
+        assert_eq!(
+            resolve_ffmpeg("src/pipeline.rs").as_deref(),
+            Some(Path::new("src/pipeline.rs"))
+        );
+        // 空串按 `ffmpeg` 处理：只到 PATH 上找，结果与逐目录扫描一致。
+        assert_eq!(resolve_ffmpeg(""), resolve_ffmpeg("ffmpeg"));
+        assert_eq!(resolve_ffmpeg("ffmpeg"), resolve_on_path("ffmpeg"));
+        // PATH 上一定有 cargo（测试正在被它驱动）。
+        let cargo = resolve_ffmpeg("cargo").expect("cargo is on PATH");
+        assert!(cargo.is_absolute());
+        // 不存在的程序名不会退化成「当前目录下的同名文件」。
+        assert_eq!(resolve_ffmpeg("liveloom-no-such-ffmpeg-7f3a"), None);
     }
 }

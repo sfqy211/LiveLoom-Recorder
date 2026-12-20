@@ -1,3 +1,4 @@
+use crate::pipeline::DanmakuContextItem;
 use crate::store::{Item, Store};
 use anyhow::{anyhow, ensure, Context, Result};
 use danmaku_kit::protocol::{self, ParsedPacket};
@@ -5,9 +6,11 @@ use danmaku_kit::timeline as kit_timeline;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader},
     path::Path,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -60,6 +63,96 @@ fn events(room_id: &str, cmd: &Value) -> Vec<danmaku_kit::time::TimedEvent> {
     protocol::parse_timed_events(cmd, room_id)
 }
 
+/// 弹幕环形缓冲的默认容量。
+pub const DEFAULT_RECENT_DANMAKU_CAPACITY: usize = 1000;
+
+/// 不进 AI 分析上下文的事件类型。
+///
+/// 进场事件（`entry`）每条都是同一句「进入了直播间」，对理解直播内容没有帮助；
+/// 热门房间里它一秒能来几十条，很快就把真正有内容的弹幕挤出缓冲。
+const AI_CONTEXT_SKIP_KINDS: [&str; 1] = ["entry"];
+
+/// 每个房间最近若干条弹幕的环形缓冲，供 Stage 2 的 AI 分析按时间窗口取上下文。
+///
+/// 只存轻量的 [`DanmakuContextItem`]（不是完整归档事件），所以一千条也占不了
+/// 多少内存；满了就淘汰最旧的。事件按到达顺序入队，时间一律取 B 站服务端
+/// 时间戳，和字幕、场次在同一条时间轴上。
+///
+/// 采集在同步代码里写、分析在异步任务里读，所以外面套的是 `std::sync::Mutex`：
+/// 写入只占一瞬间，不需要也不能在写的时候 `.await`。
+#[derive(Debug)]
+pub struct RecentDanmaku {
+    capacity: usize,
+    items: VecDeque<DanmakuContextItem>,
+}
+
+impl RecentDanmaku {
+    /// 容量至少为 1。
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            items: VecDeque::with_capacity(capacity.min(DEFAULT_RECENT_DANMAKU_CAPACITY)),
+        }
+    }
+
+    /// 追加一条；满了就淘汰最旧的。
+    pub fn push(&mut self, item: DanmakuContextItem) {
+        while self.items.len() >= self.capacity {
+            self.items.pop_front();
+        }
+        self.items.push_back(item);
+    }
+
+    /// 落在半开区间 `[start_ms, end_ms)` 里的事件，按时间先后排列。
+    ///
+    /// `limit` 是最多返回的条数：只保留**最近**的那么多条，`usize::MAX` 表示不限制。
+    /// 事件偶尔会乱序到达，所以这里按时间戳稳定排序，而不是照搬到达顺序。
+    pub fn window(&self, start_ms: i64, end_ms: i64, limit: usize) -> Vec<DanmakuContextItem> {
+        if end_ms <= start_ms || limit == 0 {
+            return Vec::new();
+        }
+        let mut items: Vec<DanmakuContextItem> = self
+            .items
+            .iter()
+            .filter(|item| (start_ms..end_ms).contains(&item.timestamp_ms))
+            .cloned()
+            .collect();
+        items.sort_by_key(|item| item.timestamp_ms);
+        let keep = items.len().min(limit);
+        items.split_off(items.len() - keep)
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+impl Default for RecentDanmaku {
+    fn default() -> Self {
+        Self::new(DEFAULT_RECENT_DANMAKU_CAPACITY)
+    }
+}
+
+/// 拿缓冲的锁。锁被毒化时照常取用里面的数据：弹幕上下文不涉及一致性，丢锁不如丢几条。
+fn lock_recent_danmaku(buffer: &Arc<Mutex<RecentDanmaku>>) -> MutexGuard<'_, RecentDanmaku> {
+    buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub struct Capture {
     pub store: Store,
     pub heartbeat_count: u64,
@@ -70,6 +163,8 @@ pub struct Capture {
     last_server_ts: Option<i64>,
     authenticated: bool,
     status: Option<CaptureStatus>,
+    /// Stage 2：最近弹幕的环形缓冲。没挂（`None`）时采集完全照旧。
+    recent_danmaku: Option<Arc<Mutex<RecentDanmaku>>>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -120,7 +215,22 @@ impl Capture {
             heartbeat_count: 0,
             refresh_metadata: false,
             status: None,
+            recent_danmaku: None,
         }
+    }
+
+    /// 挂上弹幕环形缓冲（Stage 2 的 AI 分析用）。
+    ///
+    /// 挂上之后，每归档一条事件就顺手往缓冲里推一条轻量上下文。
+    /// [`Capture::new`] 建出来的实例不挂缓冲，采集行为与之前完全一致。
+    pub fn with_recent_danmaku(mut self, buffer: Arc<Mutex<RecentDanmaku>>) -> Self {
+        self.recent_danmaku = Some(buffer);
+        self
+    }
+
+    /// 挂上的弹幕缓冲（如果有）。
+    pub fn recent_danmaku(&self) -> Option<&Arc<Mutex<RecentDanmaku>>> {
+        self.recent_danmaku.as_ref()
     }
 
     pub fn monitor(&mut self, room_id: u64) -> Result<()> {
@@ -379,7 +489,19 @@ impl Capture {
                             self.store.count_dropped()?;
                             continue;
                         }
+                        // Stage 2：归档一条，就顺手给 AI 分析留一条轻量上下文。
+                        // 没挂缓冲、或是没有内容的事件类型（进场）就不留。
+                        let context_item = self
+                            .recent_danmaku
+                            .is_some()
+                            .then(|| DanmakuContextItem::from(&timed.event))
+                            .filter(|_| {
+                                !AI_CONTEXT_SKIP_KINDS.contains(&timed.event.event_type.as_str())
+                            });
                         self.store.record(room, false, Item::Event(timed))?;
+                        if let (Some(buffer), Some(item)) = (&self.recent_danmaku, context_item) {
+                            lock_recent_danmaku(buffer).push(item);
+                        }
                     }
                     // 状态类数据不进事件流：它们没有服务端时间，属于「整场一个值」。
                     let room_key = room.room_id.clone();
@@ -633,6 +755,126 @@ mod tests {
             items.iter().all(|item| !item.contains("Coverage")),
             "心跳不应写入覆盖区间"
         );
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 2：弹幕环形缓冲
+    // ------------------------------------------------------------------
+
+    fn context_item(timestamp_ms: i64, content: &str) -> DanmakuContextItem {
+        DanmakuContextItem {
+            timestamp_ms,
+            kind: "danmaku".into(),
+            username: "观众".into(),
+            content: content.into(),
+        }
+    }
+
+    fn contents(items: &[DanmakuContextItem]) -> Vec<&str> {
+        items.iter().map(|item| item.content.as_str()).collect()
+    }
+
+    #[test]
+    fn recent_danmaku_keeps_the_newest_items_within_capacity() {
+        let mut recent = RecentDanmaku::new(3);
+        assert_eq!(recent.capacity(), 3);
+        assert!(recent.is_empty());
+        for content in ["一", "二", "三", "四"] {
+            recent.push(context_item(1_000, content));
+        }
+        assert_eq!(recent.len(), 3);
+        // 最旧的被淘汰，留下最近的。
+        assert_eq!(
+            contents(&recent.window(i64::MIN, i64::MAX, usize::MAX)),
+            ["二", "三", "四"]
+        );
+        // 容量至少为 1；默认 1000。
+        assert_eq!(RecentDanmaku::new(0).capacity(), 1);
+        assert_eq!(
+            RecentDanmaku::default().capacity(),
+            DEFAULT_RECENT_DANMAKU_CAPACITY
+        );
+    }
+
+    /// 窗口是半开区间，按时间排序（不是到达顺序），上限只保留最近的。
+    #[test]
+    fn recent_danmaku_window_is_half_open_sorted_and_limited() {
+        let mut recent = RecentDanmaku::default();
+        // 服务端时间戳偶尔会乱序到达。
+        for (timestamp_ms, content) in [
+            (5_000, "e"),
+            (1_000, "a"),
+            (3_000, "c"),
+            (2_000, "b"),
+            (4_000, "d"),
+        ] {
+            recent.push(context_item(timestamp_ms, content));
+        }
+        let all = recent.window(i64::MIN, i64::MAX, usize::MAX);
+        assert_eq!(contents(&all), ["a", "b", "c", "d", "e"]);
+        // 半开区间 [1000, 4000)：不含 4000。
+        assert_eq!(
+            contents(&recent.window(1_000, 4_000, usize::MAX)),
+            ["a", "b", "c"]
+        );
+        // 上限取最近的几条。
+        assert_eq!(contents(&recent.window(1_000, 4_000, 2)), ["b", "c"]);
+        assert_eq!(contents(&recent.window(1_000, 4_000, 100)), ["a", "b", "c"]);
+        // 空区间、空上限、窗口外：都是空。
+        assert!(recent.window(2_000, 2_000, 10).is_empty());
+        assert!(recent.window(4_000, 1_000, 10).is_empty());
+        assert!(recent.window(1_000, 4_000, 0).is_empty());
+        assert!(recent.window(10_000, 20_000, 10).is_empty());
+        recent.clear();
+        assert!(recent.is_empty());
+        assert_eq!(recent.len(), 0);
+    }
+
+    /// 挂了缓冲的采集：归档一条事件，缓冲里就多一条同时间的轻量上下文；
+    /// 进场事件不入缓冲；没挂缓冲的采集一切照旧。
+    #[test]
+    fn capture_feeds_archived_events_into_the_danmaku_ring() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let recent = Arc::new(Mutex::new(RecentDanmaku::default()));
+        let mut capture =
+            Capture::new(Store::open(dir.path())?).with_recent_danmaku(Arc::clone(&recent));
+        assert!(capture.recent_danmaku().is_some());
+        replay(&mut capture, Path::new("tests/fixtures/room.jsonl"))?;
+
+        // 回放文件里是「房间 → 已连接 → 弹幕 → 心跳 → 断开 → 重连 → 弹幕」：
+        // 两条弹幕都进了缓冲，时间取服务端时间戳（共享事件是秒，转成毫秒）。
+        let items = recent.lock().unwrap().window(0, i64::MAX, usize::MAX);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].content, "第一条弹幕");
+        assert_eq!(items[0].timestamp_ms, 1_800_000_001_000);
+        assert_eq!(items[0].kind, "danmaku");
+        assert_eq!(items[0].username, "测试观众");
+        assert_eq!(items[1].content, "第二条弹幕");
+        assert_eq!(items[1].timestamp_ms, 1_800_000_061_000);
+        // 窗口只取后半段：只剩第二条。
+        let later = recent
+            .lock()
+            .unwrap()
+            .window(1_800_000_003_000, i64::MAX, 100);
+        assert_eq!(contents(&later), ["第二条弹幕"]);
+
+        // 进场事件有服务端时间、会归档，但内容对分析没有价值：不入缓冲。
+        capture.authenticated = true;
+        let entry = serde_json::json!({
+            "cmd": "INTERACT_WORD",
+            "data": {"uid": 42, "uname": "观众", "msg_type": 1, "timestamp": 1_800_000_007u64,
+                     "uinfo": {"base": {"name": "观众"}}}
+        });
+        let bytes = protocol::make_packet(&serde_json::to_vec(&entry)?, protocol::OP_SEND_MSG)
+            .map_err(|s| anyhow!(s))?;
+        capture.frame(&bytes, 1_800_000_007_000)?;
+        assert_eq!(recent.lock().unwrap().len(), 2);
+
+        // 没挂缓冲的采集：同样的回放照常跑完，不会因为没有缓冲而出错。
+        let mut plain = Capture::new(Store::open(dir.path())?);
+        assert!(plain.recent_danmaku().is_none());
+        replay(&mut plain, Path::new("tests/fixtures/room.jsonl"))?;
         Ok(())
     }
 }
