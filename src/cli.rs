@@ -448,6 +448,8 @@ async fn serve(cli: Cli, overrides: ServeOverrides) -> Result<()> {
             config: overrides.config.clone(),
             rooms: overrides.rooms.clone(),
             account_capacity: overrides.account_capacity,
+            auto_update_checker: true,
+            update_api_base: None,
         },
     )
     .await?;

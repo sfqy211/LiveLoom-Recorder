@@ -1063,6 +1063,8 @@ pub struct RuntimeSettings {
     /// 是否从中心站拉取默认房间。
     pub hub_default_rooms_enabled: bool,
     pub sync_interval_secs: u64,
+    /// 是否在后台自动检查、下载并安装新版本。
+    pub auto_update_enabled: bool,
     pub pipeline: PipelineConfig,
     /// 用中心站账号登录绑定的设备信息；手动填写令牌或来源为环境变量时为 `None`。
     pub bound_device: Option<BoundDevice>,
@@ -1077,6 +1079,7 @@ impl Default for RuntimeSettings {
             account_capacity: DEFAULT_ACCOUNT_CAPACITY,
             hub_default_rooms_enabled: true,
             sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            auto_update_enabled: true,
             pipeline: PipelineConfig::default(),
             bound_device: None,
         }
@@ -1098,6 +1101,8 @@ struct SettingsRow {
     hub_default_rooms_enabled: bool,
     #[serde(default = "default_sync_interval")]
     sync_interval_secs: u64,
+    #[serde(default = "default_true")]
+    auto_update_enabled: bool,
     #[serde(default)]
     pipeline: StoredPipeline,
     #[serde(default)]
@@ -1119,6 +1124,7 @@ impl From<RuntimeSettings> for SettingsRow {
             account_capacity: settings.account_capacity,
             hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
             sync_interval_secs: settings.sync_interval_secs,
+            auto_update_enabled: settings.auto_update_enabled,
             pipeline: settings.pipeline.into(),
             bound_device: settings.bound_device,
         }
@@ -1134,6 +1140,7 @@ impl From<SettingsRow> for RuntimeSettings {
             account_capacity: row.account_capacity.max(1),
             hub_default_rooms_enabled: row.hub_default_rooms_enabled,
             sync_interval_secs: row.sync_interval_secs,
+            auto_update_enabled: row.auto_update_enabled,
             pipeline: row.pipeline.into(),
             bound_device: row.bound_device,
         }
@@ -1580,6 +1587,7 @@ mod tests {
             account_capacity: 5,
             hub_default_rooms_enabled: false,
             sync_interval_secs: 120,
+            auto_update_enabled: false,
             pipeline: crate::pipeline::PipelineConfig {
                 audio_subtitle: crate::pipeline::AudioSubtitleConfig {
                     enabled: true,
@@ -1647,6 +1655,7 @@ mod tests {
         );
         assert_eq!(settings.account_capacity, DEFAULT_ACCOUNT_CAPACITY);
         assert!(settings.hub_default_rooms_enabled);
+        assert!(settings.auto_update_enabled);
         assert_eq!(settings.sync_interval_secs, 60);
         assert_eq!(
             settings.pipeline,

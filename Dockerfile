@@ -33,7 +33,8 @@ EXPOSE 19610
 
 ENV TZ=Asia/Shanghai \
     LIVELOOM_HOST=0.0.0.0 \
-    LIVELOOM_PORT=19610
+    LIVELOOM_PORT=19610 \
+    LIVELOOM_CONTAINER=1
 
 ENTRYPOINT ["liveloom-recorder", "--state", "/data"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "19610"]

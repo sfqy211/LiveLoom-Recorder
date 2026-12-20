@@ -62,6 +62,9 @@ use crate::{
         account_source, ensure_private_dir, now_ms, room_source, write_private_file, AccountStatus,
         BoundDevice, ManagedAccount, ManagedRoom, RuntimeSettings, SharedStore, Store,
     },
+    update::{
+        UpdateManager, UpdatePhase, UpdateStatus, UPDATE_CHECK_INTERVAL, UPDATE_STARTUP_DELAY,
+    },
     uploader::Uploader,
 };
 
@@ -784,6 +787,10 @@ pub struct RuntimeOptions {
     pub rooms: Vec<u64>,
     /// `--account-capacity`：这是显式覆盖，总是生效。
     pub account_capacity: Option<usize>,
+    /// 是否启动后台自动更新循环。`serve` 命令会开启，测试与无头运行默认关闭。
+    pub auto_update_checker: bool,
+    /// 覆盖 GitHub API 基址（测试 / 镜像）；留空用官方地址或 `LIVELOOM_UPDATE_API_BASE`。
+    pub update_api_base: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -800,6 +807,8 @@ pub struct SettingsView {
     pub account_capacity: usize,
     pub hub_default_rooms_enabled: bool,
     pub sync_interval_secs: u64,
+    /// 是否自动检查、下载并安装新版本。
+    pub auto_update_enabled: bool,
     pub pipeline: PipelineView,
     /// 用中心站账号登录绑定设备后保存的信息；手工令牌或未绑定时为 `None`。
     pub device: Option<BoundDevice>,
@@ -849,6 +858,7 @@ impl From<&RuntimeSettings> for SettingsView {
             account_capacity: settings.account_capacity,
             hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
             sync_interval_secs: settings.sync_interval_secs,
+            auto_update_enabled: settings.auto_update_enabled,
             pipeline: PipelineView {
                 audio_subtitle: AudioSubtitleView {
                     enabled: audio.enabled,
@@ -896,6 +906,8 @@ pub struct SettingsPatch {
     pub hub_default_rooms_enabled: Option<bool>,
     #[serde(default)]
     pub sync_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub auto_update_enabled: Option<bool>,
     #[serde(default)]
     pub pipeline: Option<PipelinePatch>,
 }
@@ -1280,6 +1292,10 @@ pub struct RecorderRuntime {
     pipeline_tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
     /// 串行化手动「立即解析」，避免连点重复计费。
     analyze_gate: tokio::sync::Mutex<()>,
+    /// 自动更新管理器：检查、下载、校验与安装更新。
+    updates: Arc<UpdateManager>,
+    /// 是否允许后台自动检查更新（测试与无头模式关闭）。
+    update_checker_enabled: bool,
     started_at: Instant,
 }
 
@@ -1314,6 +1330,11 @@ impl RecorderRuntime {
         let (settings_tx, _) = watch::channel(settings.clone());
         let (shutdown_tx, _) = watch::channel(false);
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        let updates = Arc::new(UpdateManager::new(
+            &state_dir,
+            options.update_api_base.as_deref(),
+        ));
+        let update_checker_enabled = options.auto_update_checker;
         let runtime = Arc::new(Self {
             state_dir: state_dir.clone(),
             store,
@@ -1347,6 +1368,8 @@ impl RecorderRuntime {
             room_anchor: Mutex::new(HashMap::new()),
             pipeline_tasks: Mutex::new(HashMap::new()),
             analyze_gate: tokio::sync::Mutex::new(()),
+            updates,
+            update_checker_enabled,
             started_at: Instant::now(),
         });
         let _ = runtime.me.set(Arc::downgrade(&runtime));
@@ -1355,6 +1378,9 @@ impl RecorderRuntime {
         runtime.spawn_background(RecorderRuntime::hub_loop);
         runtime.spawn_background(RecorderRuntime::reconcile_loop);
         runtime.spawn_background(move |weak| RecorderRuntime::exit_loop(weak, exit_rx));
+        if options.auto_update_checker {
+            runtime.spawn_background(RecorderRuntime::update_loop);
+        }
         runtime.spawn_background(move |weak| async move {
             let Some(this) = weak.upgrade() else {
                 return;
@@ -1434,6 +1460,81 @@ impl RecorderRuntime {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    /// 自动更新管理器（Web 控制台的更新接口与优雅退出信号使用）。
+    pub fn updates(&self) -> &Arc<UpdateManager> {
+        &self.updates
+    }
+
+    pub fn update_status(&self) -> UpdateStatus {
+        self.updates.status()
+    }
+
+    /// 手动检查更新；开启自动更新时发现新版本会继续下载并应用。
+    pub async fn check_update(&self) -> UpdateStatus {
+        let auto_apply = self.settings().auto_update_enabled;
+        self.updates.check(auto_apply).await
+    }
+
+    /// 手动立即下载并安装更新（会先检查一次）。
+    pub async fn apply_update(&self) -> UpdateStatus {
+        self.updates.apply().await
+    }
+
+    /// 后台自动更新循环：开启自动更新时定期检查，发现新版本自动下载并重启应用。
+    async fn update_loop(weak: Weak<Self>) {
+        let Some(this) = weak.upgrade() else {
+            return;
+        };
+        let manager = this.updates.clone();
+        drop(this);
+        if !manager.self_update_supported() {
+            info!(
+                target: "liveloom_recorder::update",
+                "当前运行环境不支持进程内自动更新（Docker 容器或平台不受支持），跳过后台更新检查"
+            );
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(UPDATE_STARTUP_DELAY) => {}
+            _ = manager.wait_kick() => {}
+        }
+        loop {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            if this.is_shutting_down() {
+                return;
+            }
+            let enabled = this.settings().auto_update_enabled;
+            drop(this);
+            if enabled {
+                let status = manager.check(true).await;
+                match status.phase {
+                    UpdatePhase::Installing => return,
+                    UpdatePhase::Error => warn!(
+                        target: "liveloom_recorder::update",
+                        "自动检查更新失败：{}",
+                        status.message.as_deref().unwrap_or("未知错误")
+                    ),
+                    UpdatePhase::Available => info!(
+                        target: "liveloom_recorder::update",
+                        "{}",
+                        status.message.as_deref().unwrap_or("发现新版本")
+                    ),
+                    UpdatePhase::UpToDate => info!(
+                        target: "liveloom_recorder::update",
+                        "自动检查更新：当前已是最新版本"
+                    ),
+                    _ => {}
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(UPDATE_CHECK_INTERVAL) => {}
+                _ = manager.wait_kick() => {}
+            }
+        }
     }
 
     /// 最近一次探测的结果：ffmpeg 是否可用。
@@ -2786,6 +2887,9 @@ impl RecorderRuntime {
             }
             settings.sync_interval_secs = secs;
         }
+        if let Some(enabled) = patch.auto_update_enabled {
+            settings.auto_update_enabled = enabled;
+        }
         if let Some(pipeline) = &patch.pipeline {
             if let Some(audio) = &pipeline.audio_subtitle {
                 let config = &mut settings.pipeline.audio_subtitle;
@@ -2875,6 +2979,13 @@ impl RecorderRuntime {
         let _ = self.settings_tx.send(settings.clone());
         self.refresh_ffmpeg(false).await;
         self.rebalance();
+        // 刚打开自动更新时立刻唤醒后台循环检查一次，不用等下一个 6 小时周期。
+        if self.update_checker_enabled
+            && !before.auto_update_enabled
+            && settings.auto_update_enabled
+        {
+            self.updates.kick();
+        }
         info!("设置已更新");
         Ok(SettingsView::from(&settings))
     }

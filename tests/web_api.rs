@@ -156,10 +156,19 @@ struct Console {
 impl Console {
     /// `password` 为 `None` 表示控制台不设密码；`hub` 给了就把运行时指向它。
     async fn start(password: Option<&str>, hub: Option<&TestServer>) -> Self {
+        Self::start_with_update_api(password, hub, None).await
+    }
+
+    async fn start_with_update_api(
+        password: Option<&str>,
+        hub: Option<&TestServer>,
+        update_api_base: Option<&str>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let options = RuntimeOptions {
             server_url: hub.map(TestServer::url),
             node_token: hub.map(|_| TEST_TOKEN.to_string()),
+            update_api_base: update_api_base.map(str::to_string),
             ..RuntimeOptions::default()
         };
         let runtime = RecorderRuntime::start(dir.path(), options)
@@ -493,6 +502,9 @@ async fn with_a_password_the_api_requires_login() {
         (reqwest::Method::GET, "/api/v1/accounts"),
         (reqwest::Method::GET, "/api/v1/rooms"),
         (reqwest::Method::GET, "/api/v1/logs"),
+        (reqwest::Method::GET, "/api/v1/update"),
+        (reqwest::Method::POST, "/api/v1/update/check"),
+        (reqwest::Method::POST, "/api/v1/update/apply"),
         (reqwest::Method::POST, "/api/v1/rooms"),
         (reqwest::Method::POST, "/api/v1/hub/test"),
         (reqwest::Method::POST, "/api/v1/upload/flush"),
@@ -1598,6 +1610,78 @@ async fn ai_analysis_interval_is_configurable_and_validated() {
         disabled["pipeline"]["ai_analysis"]["analysis_min_danmaku"],
         0
     );
+
+    console.close().await;
+}
+
+/// 版本与自动更新：默认开启自动更新，可单独保存开关；检查更新读取 GitHub Release 并匹配平台包。
+#[tokio::test]
+async fn update_status_settings_toggle_and_check_against_mock_release() {
+    let suffix =
+        liveloom_recorder::update::platform_asset_suffix().expect("supported test platform");
+    let asset_name = format!("LiveLoom-Recorder-9.9.9{suffix}");
+    let payload = json!({
+        "tag_name": "v9.9.9",
+        "html_url": "https://github.com/sfqy211/LiveLoom-Recorder/releases/tag/v9.9.9",
+        "body": "## 更新内容\n- 测试自动更新",
+        "published_at": "2026-12-21T00:00:00Z",
+        "assets": [{
+            "name": asset_name,
+            "browser_download_url": "http://127.0.0.1:9/liveloom-recorder-update",
+            "size": 4096
+        }]
+    });
+    let mock = TestServer::start(Router::new().route(
+        "/repos/sfqy211/LiveLoom-Recorder/releases/latest",
+        get(move || {
+            let payload = payload.clone();
+            async move { Json(payload) }
+        }),
+    ))
+    .await;
+    let console = Console::start_with_update_api(None, None, Some(&mock.url())).await;
+    let client = console.anonymous();
+
+    let initial = client.get("/api/v1/update").await.ok();
+    assert_eq!(initial["phase"], "idle");
+    assert_eq!(initial["current_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(initial["update_available"], false);
+    assert!(initial["self_update_supported"].is_boolean());
+
+    let settings = client.get("/api/v1/settings").await.ok();
+    assert_eq!(settings["auto_update_enabled"], true);
+
+    let disabled = client
+        .put_json("/api/v1/settings", json!({ "auto_update_enabled": false }))
+        .await
+        .ok();
+    assert_eq!(disabled["auto_update_enabled"], false);
+    assert_eq!(
+        client.get("/api/v1/settings").await.ok()["auto_update_enabled"],
+        false
+    );
+
+    // 自动更新关闭时检查只报告可用版本，不会自动下载/重启。
+    let checked = client.post("/api/v1/update/check").await.ok();
+    assert_eq!(checked["phase"], "available", "{checked}");
+    assert_eq!(checked["latest_version"], "9.9.9");
+    assert_eq!(checked["update_available"], true);
+    assert_eq!(checked["asset_name"], asset_name.as_str());
+    assert_eq!(checked["total_bytes"], 4096);
+    assert!(checked["release_notes"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("测试自动更新"));
+
+    let status = client.get("/api/v1/update").await.ok();
+    assert_eq!(status["phase"], "available");
+    assert_eq!(status["latest_version"], "9.9.9");
+
+    let enabled = client
+        .put_json("/api/v1/settings", json!({ "auto_update_enabled": true }))
+        .await
+        .ok();
+    assert_eq!(enabled["auto_update_enabled"], true);
 
     console.close().await;
 }

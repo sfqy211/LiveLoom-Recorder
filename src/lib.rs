@@ -19,6 +19,7 @@
 //! | [`hub`] | 中心站：上传目标、连通性测试、默认房间同步 |
 //! | [`uploader`] | 弹幕批次上传 |
 //! | [`pipeline`] | Stage 2 流水线的配置与数据契约（音频转字幕、AI 分析） |
+//! | [`update`] | 自动更新：检查 GitHub Release、下载校验并替换重启（Windows / Linux） |
 //! | [`logs`] | 运行日志：终端与控制台共用一条日志流 |
 //! | [`guild`] | 主播所属公会查询 |
 
@@ -35,5 +36,6 @@ pub mod runtime;
 pub mod scheduler;
 pub mod store;
 pub mod tray;
+pub mod update;
 pub mod uploader;
 pub mod web;

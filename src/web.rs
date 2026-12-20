@@ -18,6 +18,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -32,7 +33,10 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, Notify},
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -43,6 +47,7 @@ use crate::{
         SettingsPatch, StatusView,
     },
     tray,
+    update::UpdateStatus,
 };
 
 /// 控制台默认监听地址。
@@ -274,6 +279,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/auth/logout", post(auth_logout))
         .route("/status", get(status))
         .route("/settings", get(get_settings).put(put_settings))
+        .route("/update", get(get_update))
+        .route("/update/check", post(check_update))
+        .route("/update/apply", post(apply_update))
         .route("/hub/test", post(hub_test))
         .route("/hub/sync", post(hub_sync))
         .route("/hub/device-login", post(hub_device_login))
@@ -414,6 +422,18 @@ async fn put_settings(
     Ok(Json(
         serde_json::to_value(view).map_err(anyhow::Error::from)?,
     ))
+}
+
+async fn get_update(State(state): State<SharedState>) -> Json<UpdateStatus> {
+    Json(state.runtime.update_status())
+}
+
+async fn check_update(State(state): State<SharedState>) -> Json<UpdateStatus> {
+    Json(state.runtime.check_update().await)
+}
+
+async fn apply_update(State(state): State<SharedState>) -> Json<UpdateStatus> {
+    Json(state.runtime.apply_update().await)
 }
 
 async fn hub_test(State(state): State<SharedState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -807,9 +827,32 @@ pub async fn serve(runtime: Arc<RecorderRuntime>, options: ServeOptions) -> Resu
         );
         None
     };
-    let result = axum::serve(listener, router(state))
-        .with_graceful_shutdown(wait_for_shutdown(shutdown))
-        .await;
+    let restart = runtime.updates().restart_notify();
+    let (shutdown_seen_tx, shutdown_seen_rx) = oneshot::channel::<()>();
+    let shutdown_signal = async move {
+        wait_for_shutdown(shutdown, restart).await;
+        let _ = shutdown_seen_tx.send(());
+    };
+    let server = async {
+        axum::serve(listener, router(state))
+            .with_graceful_shutdown(shutdown_signal)
+            .await
+    };
+    tokio::pin!(server);
+    // 收到停止/更新重启信号后才开始计 10 秒，等现有连接关闭超时就直接退出。
+    let result = tokio::select! {
+        result = &mut server => result,
+        _ = async {
+            let _ = shutdown_seen_rx.await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } => {
+            warn!(
+                target: "liveloom_recorder::web",
+                "等待控制台连接关闭超时，继续退出"
+            );
+            Ok(())
+        }
+    };
     // 先收掉托盘图标再退出，不然任务栏会留下一个点了没反应的「幽灵图标」。
     if let Some(tray) = tray {
         tray.quit();
@@ -829,7 +872,7 @@ async fn bind(host: &str, port: u16) -> Result<TcpListener> {
     })
 }
 
-async fn wait_for_shutdown(tray: Arc<Notify>) {
+async fn wait_for_shutdown(tray: Arc<Notify>, restart: Arc<Notify>) {
     let ctrl_c = tokio::signal::ctrl_c();
     #[cfg(unix)]
     let terminate = async {
@@ -845,17 +888,27 @@ async fn wait_for_shutdown(tray: Arc<Notify>) {
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    let updated = async {
+        restart.notified().await;
+    };
     tokio::select! {
         result = ctrl_c => {
             if let Err(error) = result {
                 warn!("无法监听 Ctrl+C：{error}");
                 std::future::pending::<()>().await;
             }
+            info!("收到停止信号，正在退出");
         }
-        _ = terminate => {}
-        _ = tray.notified() => {}
+        _ = terminate => {
+            info!("收到停止信号，正在退出");
+        }
+        _ = tray.notified() => {
+            info!("收到停止信号，正在退出");
+        }
+        _ = updated => {
+            info!("收到更新重启信号，正在退出以应用新版本");
+        }
     }
-    info!("收到停止信号，正在退出");
 }
 
 /// 监听地址是不是只对本机开放。
