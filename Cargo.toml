@@ -1,6 +1,6 @@
 [package]
 name = "liveloom-recorder"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.90"
 description = "LiveLoom Recorder：B 站直播文本采集节点"

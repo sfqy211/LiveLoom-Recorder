@@ -1,7 +1,7 @@
 {
   "name": "liveloom-recorder-console",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "LiveLoom Recorder 节点控制台（由 rust-embed 嵌入 liveloom-recorder 单文件二进制）",
   "scripts": {
