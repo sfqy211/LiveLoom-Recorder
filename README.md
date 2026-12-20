@@ -108,7 +108,7 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 
 1. **只拉音频流**：调用 B 站 `getRoomPlayInfo` 优先取纯音频流（`only_audio=true`），用 FFmpeg 抽取 `chunk_secs`（默认 60 秒）的 16 kHz 单声道 48 kbps MP3 分片，**不落盘视频**；临时音频转写完即删除。开启静音跳过时（`-35dB` 持续 2 秒以上）整块几乎无声的分片直接跳过，不浪费转写额度。
 2. **ASR 字幕识别**：把音频分片送到 OpenAI 兼容 `/audio/transcriptions` 接口（需要分句时间戳时自动请求 `verbose_json`，服务不支持则退回整段 `text`），换算到场次时间轴后作为 `SubtitleBatch` 入本地 outbox（`kind=subtitle_batch`），上传到中心站 `POST /api/v1/subtitles`。
-3. **联合字幕与弹幕的 AI 解析**：字幕仍每 60 秒分片实时转写上传，但**不是每批字幕都调模型**——默认每 `analysis_interval_secs = 300` 秒（可配 30–3600 秒）把这段时间内累计的新字幕与该时段弹幕（含 SC / 礼物 / 舰长等高价值事件）聚合一次，送给 OpenAI 兼容 `/chat/completions`，解析出总结、高光时刻（`highlights`）、话题与关键词，作为 `AiAnalysisReport` 入 outbox（`kind=ai_analysis`），上传到中心站 `POST /api/v1/analyses`；下播时会把尾段内容补做一次收尾分析；也可以在房间卡片上点「立即解析」手动触发当前最近内容的分析。
+3. **联合字幕与弹幕的 AI 解析**：字幕仍每 60 秒分片实时转写上传，但**不是每批字幕都调模型**——满足以下任一条件就聚合分析一次：① 距上次分析满 `analysis_interval_secs` 秒（默认 300 秒 / 5 分钟，可配 30–3600 秒）；② 自上次分析后累计新增弹幕达到 `analysis_min_danmaku` 条（默认 100 条，可配 0–1000，0 表示关闭条数触发）。每次把这段时间内累计的新字幕与该时段弹幕（含 SC / 礼物 / 舰长等高价值事件）聚合一次，送给 OpenAI 兼容 `/chat/completions`，解析出总结、高光时刻（`highlights`）、话题与关键词，作为 `AiAnalysisReport` 入 outbox（`kind=ai_analysis`），上传到中心站 `POST /api/v1/analyses`；下播时会把尾段内容补做一次收尾分析；也可以在房间卡片上点「立即解析」手动触发当前最近内容的分析。
 4. **预算与限流护栏**：单场转写分钟数上限（`max_asr_minutes_per_session`，默认 300）、单场对话 Token 上限（`max_chat_tokens_per_session`，默认 300000）在调用前预估拦截；429 / 5xx 按退避重试并遵守 `Retry-After`，密钥（`api_key`）仅保存在本地数据库，接口返回与日志均打码。
 
 > 中心站 `LiveLoom-Web` 已提供 `POST /api/v1/subtitles` 与 `POST /api/v1/analyses` 两个接收端点（以及公开读取 `GET /api/v1/sessions/{id}/subtitles`、`GET /api/v1/sessions/{id}/analyses`）；中心站未升级或暂不可用时，字幕批次与 AI 报告会保留在本地 outbox 等待重试，不影响弹幕上传。设备凭据归属的账号可在中心站「我的设备」查看和撤销。
