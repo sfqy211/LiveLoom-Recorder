@@ -1,0 +1,38 @@
+# LiveLoom Recorder 1Panel / 宝塔 / Docker Compose 一键部署模板
+# 使用方式：
+#   1. 在 1Panel / 宝塔「容器 -> 编排」中粘贴本文件；
+#   2. 填写 LIVELOOM_SERVER_URL（万象台地址）与 LIVELOOM_NODE_TOKEN（节点令牌）；
+#   3. 启动后访问 http://<服务器IP>:19610，在浏览器里扫码登录 B 站账号并管理采集房间。
+
+services:
+  liveloom-recorder:
+    # 推荐直接拉取发布镜像（如 ghcr.io/sfqy211/liveloom-recorder:latest）；
+    # 本地源码构建时注释 image 行并取消下方 build 注释即可。
+    image: ghcr.io/sfqy211/liveloom-recorder:latest
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
+    container_name: liveloom-recorder
+    restart: unless-stopped
+    stop_signal: SIGINT
+    environment:
+      TZ: Asia/Shanghai
+      # 中心站 LiveLoom-Web 地址（必须为 HTTPS，或同机/本机回环 HTTP）
+      LIVELOOM_SERVER_URL: ${LIVELOOM_SERVER_URL:-}
+      # 中心站签发的节点令牌（lln_...）；留空也可启动后在网页控制台填写
+      LIVELOOM_NODE_TOKEN: ${LIVELOOM_NODE_TOKEN:-}
+      # 暴露到公网时强烈建议设置控制台访问密码；仅可信局域网可留空
+      LIVELOOM_CONSOLE_PASSWORD: ${LIVELOOM_CONSOLE_PASSWORD:-}
+    ports:
+      - "${LIVELOOM_PORT:-19610}:19610"
+    volumes:
+      - recorder-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/19610; printf \"GET /api/v1/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3; grep -q \"200 OK\"'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  recorder-data:
