@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 
-import { Badge } from '../components/Badge';
+import { Badge, type Tone } from '../components/Badge';
 import { Button } from '../components/Button';
 import { Card, CardHeader, InfoNotice, PageHeader } from '../components/Layout';
 import { Skeleton } from '../components/Feedback';
 import { Switch } from '../components/Switch';
-import { IconAlert, IconCheck, IconChevronDown, IconInfo, IconKey, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconUsers, IconZap } from '../components/icons';
+import { IconAlert, IconArrowDown, IconCheck, IconChevronDown, IconExternal, IconInfo, IconKey, IconLink, IconMusic, IconRefresh, IconSliders, IconSparkles, IconUsers, IconZap } from '../components/icons';
 import { useToast } from '../components/Toast';
 import { useNow, useRefreshToken } from '../hooks/usePolling';
 import { api, errorMessage } from '../lib/api';
@@ -20,7 +20,40 @@ import type {
   PipelineTestResponse,
   SettingsResponse,
   SettingsUpdateRequest,
+  UpdateStatus,
 } from '../lib/types';
+
+/** 更新阶段到界面文案 / 色调的映射。 */
+function updateBadgeMeta(update: UpdateStatus | null): { label: string; tone: Tone; pulse?: boolean } {
+  switch (update?.phase) {
+    case 'checking':
+      return { label: '检查中', tone: 'info', pulse: true };
+    case 'up_to_date':
+      return { label: '已是最新', tone: 'ok' };
+    case 'available':
+      return { label: '发现新版本', tone: update.self_update_supported ? 'warn' : 'info' };
+    case 'downloading':
+      return { label: '下载中', tone: 'info', pulse: true };
+    case 'installing':
+      return { label: '安装重启中', tone: 'info', pulse: true };
+    case 'error':
+      return { label: '更新失败', tone: 'danger' };
+    default:
+      return { label: '尚未检查', tone: 'muted' };
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
 
 // 取值范围与后端校验保持一致（src/pipeline.rs 与 RuntimeSettings），界面上先拦一道，
 // 省得提交后才被后端打回。
@@ -412,6 +445,13 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const [testResults, setTestResults] = useState<Record<TestKind, TestResultState | null>>({ asr: null, ai: null });
   const testSeq = useRef(0);
   const languageListId = useId();
+  // 版本与自动更新：状态从 /api/v1/update 轮询；自动更新开关单独保存，不影响表单里未保存的修改。
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<'check' | 'apply' | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updatePrefBusy, setUpdatePrefBusy] = useState(false);
+  // 更新重启期间记录旧版本号，轮询健康检查直到新版本恢复响应再刷新页面。
+  const [restartBaseVersion, setRestartBaseVersion] = useState<string | null>(null);
 
   const baseline = useRef<string | null>(null);
   const dirty = form !== null && baseline.current !== null && snapshot(form) !== baseline.current;
@@ -449,6 +489,85 @@ export default function Settings({ refreshToken, health }: PageProps) {
     void load(false);
   }, [load]);
   useRefreshToken(refreshToken, (silent) => load(silent ?? true));
+
+  const refreshUpdate = useCallback(async (): Promise<void> => {
+    try {
+      const next = await api.update.status();
+      setUpdateInfo(next);
+      setUpdateError(null);
+    } catch {
+      // 更新状态读取失败不阻塞设置页；保留上一次状态，避免覆盖正在展示的进度。
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshUpdate();
+  }, [refreshUpdate]);
+
+  // 保存设置 / 刷新登录态时顺带取一次更新状态。
+  useEffect(() => {
+    void refreshUpdate();
+  }, [refreshToken, refreshUpdate]);
+
+  const updateActive = updateInfo?.phase === 'checking' || updateInfo?.phase === 'downloading' || updateInfo?.phase === 'installing';
+
+  useEffect(() => {
+    if (!updateBusy && !updateActive) return;
+    const timer = window.setInterval(() => {
+      void refreshUpdate();
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [updateBusy, updateActive, refreshUpdate]);
+
+  useEffect(() => {
+    if (!restartBaseVersion) return;
+    let cancelled = false;
+    let attempts = 0;
+    let timer = 0;
+    const check = async (): Promise<void> => {
+      attempts += 1;
+      if (cancelled) return;
+      try {
+        const latestHealth = await api.health();
+        if (cancelled) return;
+        if (latestHealth.version !== restartBaseVersion) {
+          // 新版本已经接管端口：刷新页面拿到新版控制台资源。
+          window.location.reload();
+          return;
+        }
+        const next = await api.update.status();
+        if (cancelled) return;
+        setUpdateInfo(next);
+        if (next.phase === 'error') {
+          setRestartBaseVersion(null);
+          setUpdateError(next.message ?? '自动更新失败');
+          return;
+        }
+        if (next.phase !== 'installing' && next.phase !== 'downloading' && next.phase !== 'checking') {
+          // 重启流程没有真正开始（例如下载前就已失败/取消），停止等待并允许重新操作。
+          setRestartBaseVersion(null);
+          return;
+        }
+      } catch {
+        // 节点正在退出或重启，端口暂不可达，继续等待。
+      }
+      if (attempts >= 120) {
+        if (!cancelled) {
+          setRestartBaseVersion(null);
+          setUpdateError('等待新版本启动超时，请手动刷新页面或查看节点日志');
+        }
+        return;
+      }
+      timer = window.setTimeout(() => {
+        void check();
+      }, 1500);
+    };
+    void check();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [restartBaseVersion]);
 
   // 关闭 / 刷新页面前提醒还有没保存的修改。
   useEffect(() => {
@@ -645,6 +764,133 @@ export default function Settings({ refreshToken, health }: PageProps) {
       setPipelineBusy(null);
     }
   }
+
+  function beginRestartWatch(baseVersion: string): void {
+    if (baseVersion) setRestartBaseVersion(baseVersion);
+  }
+
+  /** 更新请求在下载/安装期间可能因节点重启而断线：读取最新状态，必要时进入重启等待。 */
+  async function recoverUpdateFailure(error: unknown, baseVersion: string): Promise<void> {
+    let recovered: UpdateStatus | null = null;
+    try {
+      recovered = await api.update.status();
+    } catch {
+      // 节点已经退出准备重启。
+    }
+    if (recovered) {
+      setUpdateInfo(recovered);
+      if (recovered.phase === 'installing') {
+        beginRestartWatch(baseVersion);
+        return;
+      }
+      if (recovered.phase === 'downloading' || recovered.phase === 'checking') {
+        return;
+      }
+      const text = recovered.message ?? errorMessage(error);
+      setUpdateError(text);
+      toast.error(text);
+      return;
+    }
+    if (baseVersion) {
+      beginRestartWatch(baseVersion);
+      setUpdateError('节点正在重启以应用更新，请稍候…');
+      return;
+    }
+    const text = errorMessage(error);
+    setUpdateError(text);
+    toast.error(text);
+  }
+
+  async function checkForUpdate(): Promise<void> {
+    if (updateBusy || restartBaseVersion) return;
+    const baseVersion = updateInfo?.current_version ?? health?.version ?? '';
+    setUpdateBusy('check');
+    setUpdateError(null);
+    try {
+      const next = await api.update.check();
+      setUpdateInfo(next);
+      if (next.phase === 'installing') {
+        beginRestartWatch(baseVersion);
+      } else if (next.phase === 'error') {
+        const text = next.message ?? '检查更新失败';
+        setUpdateError(text);
+        toast.error(text);
+      } else if (next.phase === 'up_to_date') {
+        toast.success(next.message ?? '当前已是最新版本');
+      } else if (next.update_available) {
+        toast.success(next.message ?? `发现新版本 v${next.latest_version ?? ''}`);
+      }
+    } catch (error) {
+      await recoverUpdateFailure(error, baseVersion);
+    } finally {
+      setUpdateBusy(null);
+    }
+  }
+
+  async function applyUpdateNow(): Promise<void> {
+    if (updateBusy || restartBaseVersion) return;
+    const baseVersion = updateInfo?.current_version ?? health?.version ?? '';
+    setUpdateBusy('apply');
+    setUpdateError(null);
+    try {
+      const next = await api.update.apply();
+      setUpdateInfo(next);
+      if (next.phase === 'installing') {
+        beginRestartWatch(baseVersion);
+        toast.info('更新包已下载并校验，正在重启应用新版本');
+      } else if (next.phase === 'error') {
+        const text = next.message ?? '更新失败';
+        setUpdateError(text);
+        toast.error(text);
+      } else if (next.update_available) {
+        if (next.message) toast.info(next.message);
+      } else if (next.phase === 'up_to_date') {
+        toast.success(next.message ?? '当前已是最新版本');
+      }
+    } catch (error) {
+      await recoverUpdateFailure(error, baseVersion);
+    } finally {
+      setUpdateBusy(null);
+    }
+  }
+
+  async function toggleAutoUpdate(next: boolean): Promise<void> {
+    if (!saved || updatePrefBusy) return;
+    setUpdatePrefBusy(true);
+    try {
+      const result = await api.settings.setAutoUpdate(next);
+      setSaved(result);
+      toast.success(next ? '已开启自动检查并安装更新' : '已关闭自动更新');
+      if (next) {
+        // 后端保存后会立刻唤醒后台检查；先把状态切到「检查中」以便卡片开始轮询。
+        setUpdateInfo((prev) => (prev ? { ...prev, phase: 'checking', message: '已开启自动更新，正在检查新版本…' } : prev));
+      }
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setUpdatePrefBusy(false);
+    }
+  }
+
+  const updateMeta = updateBadgeMeta(updateInfo);
+  const updateRestarting = restartBaseVersion !== null;
+  const updateProgressPct =
+    updateInfo && updateInfo.total_bytes && updateInfo.total_bytes > 0
+      ? Math.min(100, Math.max(0, Math.round((updateInfo.downloaded_bytes / updateInfo.total_bytes) * 100)))
+      : 0;
+  const updateNoticeTone: 'ok' | 'warn' | 'danger' | 'info' | null = updateError
+    ? 'danger'
+    : updateInfo?.phase === 'error'
+      ? 'danger'
+      : updateInfo?.phase === 'up_to_date'
+        ? 'ok'
+        : updateInfo?.phase === 'available'
+          ? 'warn'
+          : updateInfo?.phase === 'checking'
+            ? 'info'
+            : null;
+  const updateNoticeText = updateError ?? (updateInfo?.phase === 'downloading' ? null : (updateInfo?.message ?? null));
+  const autoUpdateEnabled = saved?.auto_update_enabled ?? true;
 
   const asrResult = testResults.asr;
   const aiResult = testResults.ai;
@@ -1214,6 +1460,127 @@ export default function Settings({ refreshToken, health }: PageProps) {
             </div>
           </Card>
 
+          <Card className="settings-section">
+            <CardHeader
+              title={
+                <span className="section-title">
+                  <span className="section-title__icon" aria-hidden="true">
+                    <IconArrowDown size={16} />
+                  </span>
+                  版本与自动更新
+                </span>
+              }
+              description="自动检查 GitHub Releases。发现新版本后下载当前平台安装包、校验 SHA-256，下载完成后替换程序并自动重启节点。"
+              actions={
+                <Badge tone={updateMeta.tone} dot pulse={updateMeta.pulse} outline>
+                  {updateMeta.label}
+                </Badge>
+              }
+            />
+
+            <div className="update-overview">
+              <div className="update-overview__item">
+                <span className="update-overview__label">当前版本</span>
+                <code className="update-overview__value">v{updateInfo?.current_version ?? health?.version ?? '—'}</code>
+              </div>
+              <div className="update-overview__item">
+                <span className="update-overview__label">最新版本</span>
+                <code className="update-overview__value">{updateInfo?.latest_version ? `v${updateInfo.latest_version}` : '—'}</code>
+              </div>
+              <div className="update-overview__item">
+                <span className="update-overview__label">最近检查</span>
+                <span className="update-overview__value update-overview__value--plain">
+                  {updateInfo?.checked_at_ms ? formatRelative(updateInfo.checked_at_ms, Math.max(now, Date.now())) : '尚未检查'}
+                </span>
+              </div>
+            </div>
+
+            {updateInfo?.phase === 'downloading' && (
+              <>
+                <div
+                  className="update-progress"
+                  role="progressbar"
+                  aria-label="更新包下载进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={updateProgressPct}
+                >
+                  <div className="update-progress__bar" style={{ width: `${updateProgressPct}%` }} />
+                </div>
+                <p className="section-note update-download-note">
+                  正在下载 {updateInfo.asset_name ?? '更新包'}：{formatBytes(updateInfo.downloaded_bytes)}
+                  {updateInfo.total_bytes ? ` / ${formatBytes(updateInfo.total_bytes)}` : ''}
+                </p>
+              </>
+            )}
+
+            {updateRestarting ? (
+              <div className="notice notice--info" role="status">
+                <span className="spinner" aria-hidden="true" />
+                <span className="notice__text">新版本正在安装并重启节点，服务恢复后页面会自动刷新，请稍候…</span>
+              </div>
+            ) : (
+              updateNoticeTone &&
+              updateNoticeText && (
+                <div className={cn('notice', `notice--${updateNoticeTone}`)} role={updateNoticeTone === 'danger' ? 'alert' : 'status'}>
+                  {updateNoticeTone === 'danger' ? <IconAlert size={16} /> : updateNoticeTone === 'ok' ? <IconCheck size={16} /> : <IconInfo size={16} />}
+                  <span className="notice__text">{updateNoticeText}</span>
+                </div>
+              )
+            )}
+
+            {updateInfo && !updateInfo.self_update_supported && (
+              <InfoNotice tone="warn">
+                当前运行环境不支持进程内自动更新（Docker 容器或暂未提供对应架构的发布包）。仍可检查版本并前往发布页手动下载；容器部署请更新镜像后重新创建容器。
+              </InfoNotice>
+            )}
+
+            {updateInfo?.release_notes && (
+              <details className="update-notes" open={updateInfo.update_available}>
+                <summary className="update-notes__summary">
+                  发布说明{updateInfo.latest_version ? ` · v${updateInfo.latest_version}` : ''}
+                </summary>
+                <pre className="update-notes__body">{updateInfo.release_notes}</pre>
+              </details>
+            )}
+
+            <div className="update-actions">
+              <Button
+                icon={<IconRefresh size={16} />}
+                loading={updateBusy === 'check'}
+                disabled={updateBusy !== null || updateRestarting}
+                onClick={() => void checkForUpdate()}
+              >
+                检查更新
+              </Button>
+              {updateInfo?.update_available && updateInfo.self_update_supported && (
+                <Button
+                  variant="primary"
+                  icon={<IconArrowDown size={16} />}
+                  loading={updateBusy === 'apply' || (updateInfo.phase === 'downloading' && updateBusy === null)}
+                  disabled={updateBusy !== null || updateRestarting || updateInfo.phase === 'installing'}
+                  onClick={() => void applyUpdateNow()}
+                >
+                  {updateInfo.phase === 'downloading' ? '正在下载更新…' : `立即下载并更新到 v${updateInfo.latest_version ?? ''}`}
+                </Button>
+              )}
+              {updateInfo?.release_url && (
+                <a className="btn btn--ghost btn--sm update-actions__link" href={updateInfo.release_url} target="_blank" rel="noreferrer">
+                  <IconExternal size={14} />
+                  打开发布页
+                </a>
+              )}
+            </div>
+
+            <SwitchRow
+              label="自动检查并安装更新"
+              description="开启后，节点启动约 20 秒后会检查一次，之后每 6 小时检查 GitHub Releases；发现新版本自动下载、校验并替换程序重启，无需手动操作。Windows 与 Linux 原生运行均支持。"
+              checked={autoUpdateEnabled}
+              busy={updatePrefBusy}
+              onChange={(next) => void toggleAutoUpdate(next)}
+            />
+          </Card>
+
           <div className={cn('save-bar', dirty && 'save-bar--dirty')} role="region" aria-label="保存设置">
             <span className="save-bar__status">
               {dirty ? (
@@ -1385,12 +1752,14 @@ function SwitchRow({
   checked,
   onChange,
   compact = false,
+  busy = false,
 }: {
   label: string;
   description?: ReactNode;
   checked: boolean;
   onChange: (next: boolean) => void;
   compact?: boolean;
+  busy?: boolean;
 }) {
   return (
     <div className={cn('switch-row', compact && 'switch-row--compact')}>
@@ -1398,7 +1767,7 @@ function SwitchRow({
         <span className="switch-row__label">{label}</span>
         {description && <span className="switch-row__description">{description}</span>}
       </span>
-      <Switch checked={checked} onChange={onChange} label={label} />
+      <Switch checked={checked} onChange={onChange} label={label} busy={busy} />
     </div>
   );
 }

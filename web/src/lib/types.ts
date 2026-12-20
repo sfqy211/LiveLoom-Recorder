@@ -153,12 +153,34 @@ export interface SettingsResponse {
   account_capacity: number;
   hub_default_rooms_enabled: boolean;
   sync_interval_secs: number;
+  /** 是否自动检查、下载并安装新版本。旧版节点不下发，按开启处理。 */
+  auto_update_enabled?: boolean;
   pipeline: {
     audio_subtitle: AudioSubtitleSettings;
     ai_analysis: AiAnalysisSettings;
   };
   /** 账号绑定的设备元信息；手工填写令牌或未绑定时为 null。旧版节点不下发。 */
   device?: BoundDevice | null;
+}
+
+export type UpdatePhase = 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'installing' | 'error';
+
+/** `GET /api/v1/update`：版本与自动更新状态。 */
+export interface UpdateStatus {
+  current_version: string;
+  phase: UpdatePhase;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  asset_name: string | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  checked_at_ms: number | null;
+  message: string | null;
+  /** 当前运行环境（非容器且平台受支持）是否能进程内自动更新。 */
+  self_update_supported: boolean;
 }
 
 export interface SettingsUpdateRequest {

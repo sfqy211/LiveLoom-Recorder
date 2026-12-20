@@ -22,6 +22,7 @@ import type {
   SettingsResponse,
   SettingsUpdateRequest,
   StatusResponse,
+  UpdateStatus,
 } from './types';
 
 const PREFIX = '/api/v1';
@@ -115,6 +116,20 @@ export const api = {
     get: () => request<SettingsResponse>('/settings'),
     update: (body: SettingsUpdateRequest) =>
       request<SettingsResponse>('/settings', { method: 'PUT', body: JSON.stringify(body) }),
+    /** 单独切换自动更新开关：只提交 auto_update_enabled，不影响其他未保存的表单修改。 */
+    setAutoUpdate: (enabled: boolean) =>
+      request<SettingsResponse>('/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ auto_update_enabled: enabled }),
+      }),
+  },
+
+  update: {
+    status: () => request<UpdateStatus>('/update'),
+    /** 检查更新；开启自动更新时后端会在发现新版本后继续下载并重启。 */
+    check: () => request<UpdateStatus>('/update/check', { method: 'POST' }),
+    /** 立即下载并安装已发现的新版本（开启自动更新时无需手动点击）。 */
+    apply: () => request<UpdateStatus>('/update/apply', { method: 'POST' }),
   },
 
   hub: {

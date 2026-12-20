@@ -1553,3 +1553,106 @@
   border-radius: 50%;
   background: var(--danger-soft);
 }
+
+/* --------------------------------------------------------------------------
+   版本与自动更新（设置页）
+   -------------------------------------------------------------------------- */
+.update-overview {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.update-overview__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.update-overview__label {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.update-overview__value {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.update-overview__value--plain {
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.update-progress {
+  height: 8px;
+  margin-top: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-3);
+}
+
+.update-progress__bar {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.update-download-note {
+  margin-top: 0;
+  color: var(--text-3);
+}
+
+.update-notes {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+}
+
+.update-notes__summary {
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.update-notes__body {
+  max-height: 220px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.update-actions__link {
+  text-decoration: none;
+}
+
+@media (max-width: 640px) {
+  .update-overview {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
