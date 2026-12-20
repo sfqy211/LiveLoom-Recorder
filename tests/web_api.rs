@@ -1534,11 +1534,18 @@ async fn ai_analysis_interval_is_configurable_and_validated() {
         defaults["pipeline"]["ai_analysis"]["analysis_interval_secs"],
         300
     );
+    assert_eq!(
+        defaults["pipeline"]["ai_analysis"]["analysis_min_danmaku"],
+        100
+    );
 
     let saved = client
         .put_json(
             "/api/v1/settings",
-            json!({ "pipeline": { "ai_analysis": { "analysis_interval_secs": 600 } } }),
+            json!({ "pipeline": { "ai_analysis": {
+                "analysis_interval_secs": 600,
+                "analysis_min_danmaku": 50
+            } } }),
         )
         .await
         .ok();
@@ -1546,6 +1553,7 @@ async fn ai_analysis_interval_is_configurable_and_validated() {
         saved["pipeline"]["ai_analysis"]["analysis_interval_secs"],
         600
     );
+    assert_eq!(saved["pipeline"]["ai_analysis"]["analysis_min_danmaku"], 50);
 
     let bad = client
         .put_json(
@@ -1558,11 +1566,37 @@ async fn ai_analysis_interval_is_configurable_and_validated() {
         message.contains("analysis_interval_secs"),
         "invalid interval must explain the field: {message}"
     );
-    // 失败后保持原值。
+    let bad_count = client
+        .put_json(
+            "/api/v1/settings",
+            json!({ "pipeline": { "ai_analysis": { "analysis_min_danmaku": 1_001 } } }),
+        )
+        .await;
+    let message = bad_count.error(StatusCode::BAD_REQUEST);
+    assert!(
+        message.contains("analysis_min_danmaku"),
+        "invalid danmaku threshold must explain the field: {message}"
+    );
+    // 失败后保持原值；0 是合法值（关闭条数触发，只按时间间隔）。
     let unchanged = client.get("/api/v1/settings").await.ok();
     assert_eq!(
         unchanged["pipeline"]["ai_analysis"]["analysis_interval_secs"],
         600
+    );
+    assert_eq!(
+        unchanged["pipeline"]["ai_analysis"]["analysis_min_danmaku"],
+        50
+    );
+    let disabled = client
+        .put_json(
+            "/api/v1/settings",
+            json!({ "pipeline": { "ai_analysis": { "analysis_min_danmaku": 0 } } }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        disabled["pipeline"]["ai_analysis"]["analysis_min_danmaku"],
+        0
     );
 
     console.close().await;

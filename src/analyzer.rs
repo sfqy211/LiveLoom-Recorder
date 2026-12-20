@@ -739,6 +739,7 @@ mod tests {
             include_danmaku_context,
             max_chat_tokens_per_session: 300_000,
             analysis_interval_secs: 300,
+            analysis_min_danmaku: 100,
         }
     }
 

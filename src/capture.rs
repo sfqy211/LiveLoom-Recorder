@@ -123,6 +123,17 @@ impl RecentDanmaku {
         items.split_off(items.len() - keep)
     }
 
+    /// 半开区间 `[start_ms, end_ms)` 内的事件条数（不排序、不克隆，供按弹幕条数触发判断）。
+    pub fn count_window(&self, start_ms: i64, end_ms: i64) -> usize {
+        if end_ms <= start_ms {
+            return 0;
+        }
+        self.items
+            .iter()
+            .filter(|item| (start_ms..end_ms).contains(&item.timestamp_ms))
+            .count()
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
     }
@@ -826,6 +837,12 @@ mod tests {
         assert!(recent.window(4_000, 1_000, 10).is_empty());
         assert!(recent.window(1_000, 4_000, 0).is_empty());
         assert!(recent.window(10_000, 20_000, 10).is_empty());
+        // 触发阈值用的计数：与 window 同样的半开区间，且不受 limit 影响。
+        assert_eq!(recent.count_window(1_000, 4_000), 3);
+        assert_eq!(recent.count_window(1_000, 5_000), 4);
+        assert_eq!(recent.count_window(1_000, 5_001), 5);
+        assert_eq!(recent.count_window(4_000, 1_000), 0);
+        assert_eq!(recent.count_window(2_000, 2_000), 0);
         recent.clear();
         assert!(recent.is_empty());
         assert_eq!(recent.len(), 0);

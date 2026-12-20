@@ -312,6 +312,12 @@ fn ai_analysis_due(
     now_ms >= since.saturating_add(interval_ms.max(1_000))
 }
 
+/// 按新增弹幕条数触发 AI 分析：自上次分析后累计达到 `min_danmaku` 条即触发；
+/// `min_danmaku == 0` 表示关闭条数触发，只按时间间隔。
+fn ai_analysis_by_count(new_danmaku: usize, min_danmaku: u64) -> bool {
+    min_danmaku > 0 && new_danmaku as u64 >= min_danmaku
+}
+
 /// 某个房间的 Stage 2 后台循环：开播时抓音频 → 转写 → 入队 → 联合弹幕做 AI 分析。
 ///
 /// 每轮重新读取全局设置与房间覆盖，所以页面上的开关与参数改了下一轮就生效；
@@ -447,12 +453,30 @@ async fn pipeline_room_loop(
             }
         }
 
-        // AI 解析按配置间隔聚合一次：每个音频分片产出的字幕只入字幕队列，
-        // 不再逐片调用对话模型。
+        // AI 解析聚合触发：满足任一条件就分析一次——
+        // 1) 距上次分析已满 `analysis_interval_secs` 秒；
+        // 2) 自上次分析后累计的新弹幕达到 `analysis_min_danmaku` 条（0 表示关闭）。
+        // 字幕仍按音频分片实时转写入队，不逐片调用对话模型。
         if ai_on {
-            let interval_ms =
-                (settings.pipeline.ai_analysis.analysis_interval_secs as i64).saturating_mul(1_000);
-            if ai_analysis_due(&status, live.live_start_ms, now_ms(), interval_ms) {
+            let cfg = &settings.pipeline.ai_analysis;
+            let interval_ms = (cfg.analysis_interval_secs as i64).saturating_mul(1_000);
+            let now = now_ms();
+            let since_ms = status
+                .last_analysis_at_ms
+                .unwrap_or(live.live_start_ms)
+                .max(live.live_start_ms);
+            let due_by_time = ai_analysis_due(&status, live.live_start_ms, now, interval_ms);
+            let new_danmaku = if cfg.analysis_min_danmaku > 0 {
+                let buffer = rt.danmaku_buffer(live.room_id);
+                let guard = buffer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.count_window(since_ms.saturating_add(1), now.saturating_add(1))
+            } else {
+                0
+            };
+            let due_by_count = ai_analysis_by_count(new_danmaku, cfg.analysis_min_danmaku);
+            if due_by_time || due_by_count {
                 match run_ai_analysis(&rt, &live, &mut status).await {
                     Ok(()) | Err(AiRunError::NoContent) => {
                         status.stage = PipelineStageState::Idle;
@@ -810,6 +834,7 @@ pub struct AiAnalysisView {
     pub include_danmaku_context: bool,
     pub max_chat_tokens_per_session: u64,
     pub analysis_interval_secs: u64,
+    pub analysis_min_danmaku: u64,
 }
 
 impl From<&RuntimeSettings> for SettingsView {
@@ -845,6 +870,7 @@ impl From<&RuntimeSettings> for SettingsView {
                     include_danmaku_context: analysis.include_danmaku_context,
                     max_chat_tokens_per_session: analysis.max_chat_tokens_per_session,
                     analysis_interval_secs: analysis.analysis_interval_secs,
+                    analysis_min_danmaku: analysis.analysis_min_danmaku,
                 },
             },
             device: settings.bound_device.clone(),
@@ -928,6 +954,8 @@ pub struct AiAnalysisPatch {
     pub max_chat_tokens_per_session: Option<u64>,
     #[serde(default)]
     pub analysis_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub analysis_min_danmaku: Option<u64>,
 }
 
 /// 一个账号在控制台里的样子。
@@ -2818,6 +2846,9 @@ impl RecorderRuntime {
                 }
                 if let Some(value) = analysis.analysis_interval_secs {
                     config.analysis_interval_secs = value;
+                }
+                if let Some(value) = analysis.analysis_min_danmaku {
+                    config.analysis_min_danmaku = value;
                 }
             }
         }
@@ -4733,5 +4764,18 @@ mod tests {
         // 窗口不早于开播锚点。
         let early = live_start + 100_000;
         assert_eq!(analysis_window(&[], early, live_start), (live_start, early));
+    }
+
+    /// 按弹幕条数触发：达到阈值即触发；0 表示关闭条数触发、只走时间间隔。
+    #[test]
+    fn ai_analysis_triggers_when_danmaku_count_reaches_threshold() {
+        assert!(!ai_analysis_by_count(0, 100));
+        assert!(!ai_analysis_by_count(99, 100));
+        assert!(ai_analysis_by_count(100, 100));
+        assert!(ai_analysis_by_count(105, 100));
+        // 阈值 1：第一条弹幕就触发。
+        assert!(ai_analysis_by_count(1, 1));
+        // 0 关闭条数触发：哪怕新增上万条也只看时间间隔。
+        assert!(!ai_analysis_by_count(10_000, 0));
     }
 }
