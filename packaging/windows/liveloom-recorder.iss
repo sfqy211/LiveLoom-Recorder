@@ -1,4 +1,4 @@
-; LiveLoom Recorder Windows 原生安装包脚本（Inno Setup 6）
+﻿; LiveLoom Recorder Windows 原生安装包脚本（Inno Setup 6）
 ; 纯 Rust 后台服务 + 内嵌静态 Web 控制台 + 轻量原生系统托盘，不依赖任何 WebView2 / Tauri 壳。
 
 #define MyAppName "LiveLoom Recorder"

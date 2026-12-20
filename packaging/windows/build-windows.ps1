@@ -1,4 +1,4 @@
-# LiveLoom Recorder Windows 一键构建脚本（原生无 WebView，输出便携 ZIP 与 Inno Setup 安装包）
+﻿# LiveLoom Recorder Windows 一键构建脚本（原生无 WebView，输出便携 ZIP 与 Inno Setup 安装包）
 # 用法：在仓库根目录执行 `powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1`
 
 param(

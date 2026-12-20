@@ -135,7 +135,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           $env:LIVELOOM_VERSION = $env:VERSION
-          powershell -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Version $env:VERSION -SkipWeb
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Version $env:VERSION -SkipWeb
           Get-ChildItem dist\windows\* -File | Where-Object { $_.Extension -in '.zip', '.exe' } | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)" | Set-Content -Encoding ASCII -LiteralPath "$($_.FullName).sha256"
