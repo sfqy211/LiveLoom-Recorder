@@ -22,6 +22,8 @@
 //! | [`logs`] | 运行日志：终端与控制台共用一条日志流 |
 //! | [`guild`] | 主播所属公会查询 |
 
+pub mod analyzer;
+pub mod asr;
 pub mod bilibili;
 pub mod capture;
 pub mod cli;

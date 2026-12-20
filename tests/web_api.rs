@@ -746,6 +746,7 @@ async fn rooms_can_be_added_toggled_and_removed() {
         )
         .await
         .expect(StatusCode::CREATED);
+    let added = added["room"].clone();
     assert_eq!(added["room_id"], 527206);
     assert_eq!(added["source"], "local");
     assert_eq!(added["enabled"], true);
@@ -757,7 +758,7 @@ async fn rooms_can_be_added_toggled_and_removed() {
         client
             .post_json("/api/v1/rooms", json!({ "room": "2233" }))
             .await
-            .expect(StatusCode::CREATED)["room_id"],
+            .expect(StatusCode::CREATED)["room"]["room_id"],
         2233
     );
 
@@ -801,6 +802,7 @@ async fn rooms_can_be_added_toggled_and_removed() {
         )
         .await
         .ok();
+    let updated = updated["room"].clone();
     assert_eq!(updated["room_id"], 2233);
     assert_eq!(updated["enabled"], false);
     assert_eq!(updated["phase"], "paused");
@@ -815,6 +817,7 @@ async fn rooms_can_be_added_toggled_and_removed() {
         )
         .await
         .ok();
+    let updated = updated["room"].clone();
     assert_eq!(updated["audio_subtitle_enabled"], Value::Null);
     assert_eq!(updated["remark"], "夜班");
     assert!(client
@@ -834,8 +837,8 @@ async fn rooms_can_be_added_toggled_and_removed() {
         .patch_json("/api/v1/rooms/2233", json!({ "enabled": true }))
         .await
         .ok();
-    assert_eq!(updated["enabled"], true);
-    assert_eq!(updated["phase"], "waiting_slot");
+    assert_eq!(updated["room"]["enabled"], true);
+    assert_eq!(updated["room"]["phase"], "waiting_slot");
     assert_eq!(client.delete("/api/v1/rooms/2233").await.ok()["ok"], true);
     let rooms = rooms_by_id(client.get("/api/v1/rooms").await.ok());
     assert_eq!(rooms.keys().copied().collect::<Vec<_>>(), vec![527206]);
@@ -1162,5 +1165,180 @@ async fn upload_flush_explains_when_no_hub_is_configured() {
         flushed["message"].as_str().unwrap().contains("尚未配置"),
         "{flushed}"
     );
+    console.close().await;
+}
+
+/// 假的 OpenAI 兼容接口：`/v1/models` 与 `/v1/chat/completions`。
+fn model_router() -> Router {
+    Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({ "data": [{ "id": "whisper-1" }] })) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|Json(_): Json<Value>| async {
+                Json(json!({
+                    "choices": [{ "message": { "content": "{\"ok\": true}" } }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+                }))
+            }),
+        )
+}
+
+/// 设置页的「测试 ASR / AI 连接」：表单里的非空字段覆盖已保存配置，
+/// 空请求体沿用已保存配置；填错地址给出可读的失败原因。
+#[tokio::test]
+async fn pipeline_connection_tests_use_saved_and_form_settings() {
+    let model = TestServer::start(model_router()).await;
+    let base_url = format!("{}/v1", model.url());
+    let console = Console::start(None, None).await;
+    let client = console.anonymous();
+
+    let empty = client.post("/api/v1/pipeline/test-ai").await.ok();
+    assert_eq!(empty["ok"], false, "{empty}");
+    assert!(
+        empty["message"].as_str().unwrap().contains("Base URL"),
+        "{empty}"
+    );
+
+    let asr = client
+        .post_json(
+            "/api/v1/pipeline/test-asr",
+            json!({ "base_url": base_url, "model": "whisper-1", "api_key": "sk-test-123456" }),
+        )
+        .await
+        .ok();
+    let health = client.get("/api/v1/health").await.ok();
+    if health["ffmpeg_available"] == true {
+        assert_eq!(asr["ok"], true, "{asr}");
+        assert!(
+            asr["message"]
+                .as_str()
+                .unwrap()
+                .contains("ASR 接口连接成功"),
+            "{asr}"
+        );
+        assert!(asr["latency_ms"].is_u64(), "{asr}");
+    } else {
+        assert_eq!(asr["ok"], false, "{asr}");
+        assert!(asr["message"].as_str().unwrap().contains("ffmpeg"), "{asr}");
+    }
+
+    let ai = client
+        .post_json(
+            "/api/v1/pipeline/test-ai",
+            json!({ "base_url": base_url, "model": "gpt-4o-mini" }),
+        )
+        .await
+        .ok();
+    assert_eq!(ai["ok"], true, "{ai}");
+    assert!(
+        ai["message"]
+            .as_str()
+            .unwrap()
+            .contains("AI 对话接口连接成功"),
+        "{ai}"
+    );
+
+    // 保存配置后，空请求体也能测通。
+    client
+        .put_json(
+            "/api/v1/settings",
+            json!({
+                "pipeline": {
+                    "audio_subtitle": {
+                        "enabled": false,
+                        "base_url": base_url,
+                        "model": "whisper-1",
+                        "api_key": "sk-test-123456"
+                    },
+                    "ai_analysis": {
+                        "enabled": false,
+                        "base_url": base_url,
+                        "model": "gpt-4o-mini"
+                    }
+                }
+            }),
+        )
+        .await
+        .ok();
+    let ai_saved = client.post("/api/v1/pipeline/test-ai").await.ok();
+    assert_eq!(ai_saved["ok"], true, "{ai_saved}");
+
+    let bad = client
+        .post_json(
+            "/api/v1/pipeline/test-ai",
+            json!({ "base_url": "not-a-url", "model": "m" }),
+        )
+        .await
+        .ok();
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(!bad["message"].as_str().unwrap().is_empty(), "{bad}");
+    console.close().await;
+}
+
+/// 「立即解析」：房间不存在 404、未启用 / 缺锚点 / 没有内容时给出可读原因；
+/// 房间列表与状态接口都带上 Stage 2 的流水线状态与队列计数。
+#[tokio::test]
+async fn analyze_now_explains_preconditions_and_status_exposes_pipeline() {
+    let console = Console::start(None, None).await;
+    let client = console.anonymous();
+
+    let missing = client.post("/api/v1/rooms/999999/analyze-now").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let added = client
+        .post_json("/api/v1/rooms", json!({ "room": "2233" }))
+        .await
+        .expect(StatusCode::CREATED);
+    assert!(added["room"]["pipeline"].is_null(), "{added}");
+
+    let disabled = client.post("/api/v1/rooms/2233/analyze-now").await.ok();
+    assert_eq!(disabled["ok"], false, "{disabled}");
+    assert!(
+        disabled["message"]
+            .as_str()
+            .unwrap()
+            .contains("未启用 AI 解析"),
+        "{disabled}"
+    );
+
+    // 房间单独开启覆盖后，状态里立刻能反映出来。
+    let patched = client
+        .patch_json("/api/v1/rooms/2233", json!({ "ai_analysis_enabled": true }))
+        .await
+        .ok();
+    assert_eq!(patched["room"]["ai_analysis_enabled"], true);
+    assert_eq!(patched["room"]["pipeline"]["ai_analysis_active"], true);
+
+    let no_config = client.post("/api/v1/rooms/2233/analyze-now").await.ok();
+    assert_eq!(no_config["ok"], false, "{no_config}");
+    assert!(
+        no_config["message"].as_str().unwrap().contains("尚未配置"),
+        "{no_config}"
+    );
+
+    let status = client.get("/api/v1/status").await.ok();
+    let pipeline_rooms = status["pipeline_rooms"].as_array().expect("pipeline_rooms");
+    assert_eq!(pipeline_rooms.len(), 1, "{status}");
+    assert_eq!(pipeline_rooms[0]["room_id"], "2233");
+    assert_eq!(pipeline_rooms[0]["ai_analysis_active"], true);
+    assert!(
+        status["queue"]["pending_subtitle_batches"].is_u64(),
+        "{status}"
+    );
+    assert!(status["queue"]["pending_ai_reports"].is_u64(), "{status}");
+
+    // 关掉覆盖后，流水线状态回到未启用。
+    let off = client
+        .patch_json(
+            "/api/v1/rooms/2233",
+            json!({ "ai_analysis_enabled": false }),
+        )
+        .await
+        .ok();
+    assert_eq!(off["room"]["ai_analysis_enabled"], false);
+    assert_eq!(off["room"]["pipeline"]["ai_analysis_active"], false);
     console.close().await;
 }

@@ -284,6 +284,9 @@ pub fn router(state: SharedState) -> Router {
         .route("/accounts/{uid}", delete(remove_account))
         .route("/rooms", get(list_rooms).post(add_room))
         .route("/rooms/{room_id}", patch(update_room).delete(remove_room))
+        .route("/rooms/{room_id}/analyze-now", post(analyze_room_now))
+        .route("/pipeline/test-asr", post(pipeline_test_asr))
+        .route("/pipeline/test-ai", post(pipeline_test_ai))
         .route("/logs", get(logs_page))
         .route("/upload/flush", post(upload_flush));
     Router::new()
@@ -518,7 +521,10 @@ async fn add_room(
         return Err(ApiError::bad_request("缺少 room 字段"));
     };
     let room = state.runtime.add_room(&room, body.remark).await?;
-    Ok((StatusCode::CREATED, Json(room_json(&room)?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "room": room_json(&room)? })),
+    ))
 }
 
 async fn update_room(
@@ -528,7 +534,7 @@ async fn update_room(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let patch = parse_body(body)?;
     let room = state.runtime.update_room(room_id, patch)?;
-    Ok(Json(room_json(&room)?))
+    Ok(Json(json!({ "room": room_json(&room)? })))
 }
 
 async fn remove_room(
@@ -537,6 +543,56 @@ async fn remove_room(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state.runtime.remove_room(room_id)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn analyze_room_now(
+    State(state): State<SharedState>,
+    Path(room_id): Path<u64>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let outcome = state.runtime.analyze_room_now(room_id).await?;
+    Ok(Json(json!({
+        "ok": outcome.ok,
+        "message": outcome.message,
+        "report_summary": outcome.report_summary,
+    })))
+}
+
+/// 测试连接请求体允许为空：空体等价于全部字段省略（用已保存配置）。
+fn parse_optional_json<T>(body: &axum::body::Bytes) -> Result<T, ApiError>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ApiError::bad_request(format!("请求体不是合法 JSON：{error}")))
+}
+
+async fn pipeline_test_asr(
+    State(state): State<SharedState>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request: crate::runtime::PipelineAsrTestRequest = parse_optional_json(&body)?;
+    let outcome = state.runtime.test_asr_endpoint(request).await;
+    Ok(Json(json!({
+        "ok": outcome.ok,
+        "message": outcome.message,
+        "latency_ms": outcome.latency_ms,
+    })))
+}
+
+async fn pipeline_test_ai(
+    State(state): State<SharedState>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request: crate::runtime::PipelineAiTestRequest = parse_optional_json(&body)?;
+    let outcome = state.runtime.test_ai_endpoint(request).await;
+    Ok(Json(json!({
+        "ok": outcome.ok,
+        "message": outcome.message,
+        "latency_ms": outcome.latency_ms,
+    })))
 }
 
 #[derive(Deserialize)]

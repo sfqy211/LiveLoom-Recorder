@@ -46,10 +46,15 @@ use tokio::{
 use tracing::{info, warn};
 
 use crate::{
+    analyzer::{self, AnalysisInput},
+    asr::{self, AudioCaptureRequest, ClientOptions, Endpoint, OpenAiModelClient, TempAudioFile},
     bilibili::{self, AccountFailure, Session},
-    capture::{self, Capture, Phase},
+    capture::{self, Capture, Phase, RecentDanmaku},
     hub::{HubClient, HubDefaultRoom, HubEndpoint, RoomsResponse},
-    pipeline::{detect_ffmpeg, Secret},
+    pipeline::{
+        detect_ffmpeg, DanmakuContextItem, PipelineStageState, RoomPipelineStatus, Secret,
+        SubtitleBatch, SubtitleSegment,
+    },
     scheduler::{self, Health, Scheduler},
     store::{
         account_source, ensure_private_dir, now_ms, room_source, write_private_file, AccountStatus,
@@ -149,10 +154,21 @@ pub enum RoomExit {
 /// 每个房间独立 task、独立 SQLite 连接。这样某个房间的 B 站连接出问题
 /// （断流、被风控、房间不存在）只影响它自己，其它房间照常录。
 pub async fn room_loop(state: PathBuf, login: Session, room: u64) -> Result<RoomExit> {
+    let recent = Arc::new(Mutex::new(RecentDanmaku::default()));
+    room_loop_with_recent(state, login, room, recent).await
+}
+
+/// 带共享弹幕环形缓冲的录制任务（常驻运行时用它给 Stage 2 AI 分析留上下文）。
+pub async fn room_loop_with_recent(
+    state: PathBuf,
+    login: Session,
+    room: u64,
+    recent: Arc<Mutex<RecentDanmaku>>,
+) -> Result<RoomExit> {
     // 每个 task 用自己的连接：rusqlite 的 Connection 不是 Sync，
     // 共享一个会给所有房间加锁，多房间就退化成串行了。
     let mut store = Store::open(&state)?;
-    let mut capture = Capture::new(store);
+    let mut capture = Capture::new(store).with_recent_danmaku(Arc::clone(&recent));
     capture.monitor(room)?;
     let mut consecutive_failures = 0_u32;
     loop {
@@ -186,8 +202,487 @@ pub async fn room_loop(state: PathBuf, login: Session, room: u64) -> Result<Room
         tokio::time::sleep(delay).await;
         // 释放连接，下一轮重新打开
         store = Store::open(&state)?;
-        capture = Capture::new(store);
+        capture = Capture::new(store).with_recent_danmaku(Arc::clone(&recent));
         capture.monitor(room)?;
+    }
+}
+
+/// 全局开关与房间三态覆盖合成出的实际启用状态：(音频转字幕, AI 分析)。
+fn effective_pipeline(settings: &RuntimeSettings, room: &ManagedRoom) -> (bool, bool) {
+    let audio = room
+        .audio_subtitle_enabled
+        .unwrap_or(settings.pipeline.audio_subtitle.enabled);
+    let analysis = room
+        .ai_analysis_enabled
+        .unwrap_or(settings.pipeline.ai_analysis.enabled);
+    (audio, analysis)
+}
+
+/// 设置页「测试连接」用的短超时参数（不让用户等太久）。
+fn probe_client_options() -> ClientOptions {
+    ClientOptions {
+        connect_timeout: Duration::from_secs(5),
+        asr_timeout: Duration::from_secs(30),
+        chat_timeout: Duration::from_secs(30),
+        ..ClientOptions::default()
+    }
+}
+
+/// 直播间正在直播时探测到的场次信息。
+struct LiveRoomInfo {
+    room_id: u64,
+    streamer_uid: String,
+    streamer_name: String,
+    title: String,
+    live_start_ms: i64,
+}
+
+/// 查询直播间是否在播；正在直播则连同真实开播锚点一起返回。
+async fn fetch_live_room(session: &Session, room_id: u64) -> anyhow::Result<Option<LiveRoomInfo>> {
+    let info = session
+        .api
+        .get_room_info(room_id)
+        .await
+        .map_err(|error| anyhow!("获取房间信息失败：{error}"))?;
+    if !info.is_live {
+        return Ok(None);
+    }
+    let live_secs = session
+        .api
+        .get_live_time(room_id)
+        .await
+        .map_err(|error| anyhow!("获取开播时间失败：{error}"))?
+        .ok_or_else(|| anyhow!("房间在直播中，但接口没有返回开播时间"))?;
+    let live_start_ms = danmaku_kit::timeline::to_unix_millis(live_secs as i64)
+        .ok_or_else(|| anyhow!("开播时间不是合法的 Unix 时间戳：{live_secs}"))?;
+    let streamer_uid = info
+        .room
+        .uid
+        .filter(|uid| *uid > 0)
+        .map(|uid| uid.to_string())
+        .unwrap_or_default();
+    let streamer_name = if info.room.uname.is_empty() {
+        format!("UID {streamer_uid}")
+    } else {
+        info.room.uname.clone()
+    };
+    let title = if info.room.title.is_empty() {
+        "直播间".to_string()
+    } else {
+        info.room.title.clone()
+    };
+    Ok(Some(LiveRoomInfo {
+        room_id,
+        streamer_uid,
+        streamer_name,
+        title,
+        live_start_ms,
+    }))
+}
+
+/// 给 AI 分析划定时间窗口：有字幕时取最近一段字幕的覆盖范围，没有字幕就取最近 5 分钟的弹幕。
+fn analysis_window(subtitles: &[SubtitleSegment], now_ms: i64, live_start_ms: i64) -> (i64, i64) {
+    let (start, end) = if let (Some(first), Some(last)) = (subtitles.first(), subtitles.last()) {
+        (
+            first.start_ms.min(last.start_ms),
+            last.end_ms.max(first.end_ms),
+        )
+    } else {
+        (now_ms.saturating_sub(5 * 60_000), now_ms)
+    };
+    let start = start.max(live_start_ms);
+    let end = end.max(start.saturating_add(1));
+    (start, end)
+}
+
+/// 某个房间的 Stage 2 后台循环：开播时抓音频 → 转写 → 入队 → 联合弹幕做 AI 分析。
+///
+/// 每轮重新读取全局设置与房间覆盖，所以页面上的开关与参数改了下一轮就生效；
+/// 被 `sync_pipeline_tasks` abort 时，正在跑的 ffmpeg 子进程与临时音频文件都会
+/// 在析构函数里清理掉。
+async fn pipeline_room_loop(
+    weak: Weak<RecorderRuntime>,
+    state_dir: PathBuf,
+    session: Session,
+    room_id: u64,
+) {
+    let room_key = room_id.to_string();
+    let mut status = {
+        let Some(rt) = weak.upgrade() else {
+            return;
+        };
+        rt.store
+            .with(|store| store.load_pipeline_status(&room_key))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| RoomPipelineStatus::new(&room_key))
+    };
+    loop {
+        let Some(rt) = weak.upgrade() else {
+            return;
+        };
+        if rt.is_shutting_down() {
+            break;
+        }
+        let settings = rt.settings();
+        let Ok(Some(room)) = rt.store.with(|store| store.managed_room(room_id)) else {
+            break;
+        };
+        if !room.enabled {
+            break;
+        }
+        let (asr_on, ai_on) = effective_pipeline(&settings, &room);
+        status.audio_subtitle_active = asr_on;
+        status.ai_analysis_active = ai_on;
+        if !asr_on && !ai_on {
+            status.stage = PipelineStageState::Idle;
+            let _ = rt
+                .store
+                .with(|store| store.save_pipeline_status(&room_key, &status));
+            break;
+        }
+
+        // 探测是否在播：未开播就等下一轮。
+        let live =
+            match tokio::time::timeout(Duration::from_secs(10), fetch_live_room(&session, room_id))
+                .await
+            {
+                Ok(Ok(Some(live))) => live,
+                Ok(Ok(None)) => {
+                    status.stage = PipelineStageState::Idle;
+                    status.last_error = None;
+                    let _ = rt
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    drop(rt);
+                    tokio::time::sleep(PIPELINE_IDLE_POLL).await;
+                    continue;
+                }
+                Ok(Err(error)) => {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some(error.to_string());
+                    let _ = rt
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    drop(rt);
+                    tokio::time::sleep(PIPELINE_IDLE_POLL).await;
+                    continue;
+                }
+                Err(_) => {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some("查询直播间状态超时".to_string());
+                    let _ = rt
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    drop(rt);
+                    tokio::time::sleep(PIPELINE_IDLE_POLL).await;
+                    continue;
+                }
+            };
+        if status.session_anchor_ms != Some(live.live_start_ms) {
+            // 换场了：计数清零，并丢掉上一场的字幕缓存。
+            status.reset_for_session_if_needed(live.live_start_ms);
+            locked(&rt.room_subtitles).remove(&room_id);
+        }
+        locked(&rt.room_anchor).insert(room_id, live.live_start_ms);
+
+        let mut new_subtitles = false;
+        if asr_on {
+            match run_asr_chunk(&rt, &session, &live, &mut status, &state_dir).await {
+                Ok(produced) => new_subtitles = produced,
+                Err(AsrRunError::Skip(message)) => {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some(message);
+                    let _ = rt
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    drop(rt);
+                    tokio::time::sleep(PIPELINE_SKIP_DELAY).await;
+                    continue;
+                }
+                Err(AsrRunError::Retry(message)) => {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some(message);
+                    let _ = rt
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    drop(rt);
+                    tokio::time::sleep(PIPELINE_IDLE_POLL).await;
+                    continue;
+                }
+            }
+        }
+
+        if ai_on && (!asr_on || new_subtitles) {
+            match run_ai_analysis(&rt, &live, &mut status).await {
+                Ok(()) => {}
+                Err(AiRunError::NoContent) => {
+                    status.stage = PipelineStageState::Idle;
+                    status.last_error = None;
+                }
+                Err(AiRunError::Skip(message)) => {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some(message);
+                }
+            }
+        }
+        let _ = rt
+            .store
+            .with(|store| store.save_pipeline_status(&room_key, &status));
+        drop(rt);
+        if asr_on {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            tokio::time::sleep(PIPELINE_DANMAKU_ONLY_INTERVAL).await;
+        }
+    }
+}
+
+/// 抓音频并转写一轮时的失败分类。
+enum AsrRunError {
+    /// 配置不齐、额度耗尽、找不到 ffmpeg 等：不必马上重试。
+    Skip(String),
+    /// 网络、抓流、转写接口失败：下一轮重试。
+    Retry(String),
+}
+
+/// 抓取一段直播音频 → 静音判断 → ASR 转写 → 字幕批次入队。
+///
+/// 返回 `true` 表示本轮产出了新字幕（调用方据此决定是否触发 AI 分析）。
+async fn run_asr_chunk(
+    rt: &RecorderRuntime,
+    session: &Session,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    state_dir: &Path,
+) -> Result<bool, AsrRunError> {
+    let settings = rt.settings();
+    let cfg = settings.pipeline.audio_subtitle.clone();
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err(AsrRunError::Skip(
+            "音频转字幕已启用但尚未配置 ASR 接口地址（Base URL）或模型".to_string(),
+        ));
+    }
+    if status.asr_minutes_used >= cfg.max_asr_minutes_per_session {
+        return Err(AsrRunError::Skip(format!(
+            "本场音频转写已达到上限 {} 分钟，本场不再继续转写",
+            cfg.max_asr_minutes_per_session
+        )));
+    }
+    if !detect_ffmpeg(&cfg.ffmpeg_path) {
+        return Err(AsrRunError::Skip(format!(
+            "找不到可用的 ffmpeg（{}）：安装 ffmpeg 或在设置中填写 ffmpeg_path",
+            cfg.ffmpeg_path
+        )));
+    }
+
+    // 优先要纯音频流（FLV 内只有 AAC），拿不到再退回完整流。
+    let stream_info = match session.api.get_room_play_info(live.room_id, true).await {
+        Ok(info) => info,
+        Err(first) => match session.api.get_room_play_info(live.room_id, false).await {
+            Ok(info) => info,
+            Err(second) => {
+                return Err(AsrRunError::Retry(format!(
+                    "获取直播流地址失败：{first}；重试：{second}"
+                )));
+            }
+        },
+    };
+    if stream_info.stream_url.trim().is_empty() {
+        return Err(AsrRunError::Retry(
+            "B 站返回的直播流地址为空（可能已下播）".to_string(),
+        ));
+    }
+
+    let temp = TempAudioFile::new(state_dir.join("audio-tmp"), "mp3");
+    let chunk_start_ms = now_ms();
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("User-Agent".to_string(), bilibili::USER_AGENT.to_string());
+    headers.insert(
+        "Referer".to_string(),
+        format!("https://live.bilibili.com/{}", live.room_id),
+    );
+    let cookie = session.credential.cookie_header();
+    if !cookie.trim().is_empty() {
+        headers.insert("Cookie".to_string(), cookie);
+    }
+    let request = AudioCaptureRequest {
+        stream_url: stream_info.stream_url,
+        headers,
+        ffmpeg_path: cfg.ffmpeg_path.clone(),
+        chunk_secs: cfg.chunk_secs,
+        skip_silence: cfg.skip_silence,
+        output_path: temp.path().to_path_buf(),
+    };
+
+    status.stage = PipelineStageState::CapturingAudio;
+    let _ = rt
+        .store
+        .with(|store| store.save_pipeline_status(&status.room_id, status));
+    let captured = match asr::capture_audio_chunk(&request).await {
+        Ok(chunk) => chunk,
+        Err(error) => return Err(AsrRunError::Retry(format!("抓取直播音频失败：{error}"))),
+    };
+    status.chunks_processed = status.chunks_processed.saturating_add(1);
+    status.last_chunk_at_ms = Some(now_ms());
+    if captured.silent {
+        status.chunks_skipped_silence = status.chunks_skipped_silence.saturating_add(1);
+        status.stage = PipelineStageState::Idle;
+        return Ok(false);
+    }
+    let chunk_end_ms = chunk_start_ms.saturating_add(captured.duration_ms);
+    let audio_bytes = match temp.read() {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(AsrRunError::Retry(format!("读取音频分片失败：{error}"))),
+    };
+
+    status.stage = PipelineStageState::Transcribing;
+    let _ = rt
+        .store
+        .with(|store| store.save_pipeline_status(&status.room_id, status));
+
+    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
+    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
+        .map_err(|error| AsrRunError::Skip(format!("ASR 接口配置无效：{error}")))?;
+    let transcription = match client
+        .transcribe(
+            audio_bytes,
+            asr::AUDIO_FILENAME,
+            &cfg.language,
+            chunk_start_ms,
+            chunk_end_ms,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => return Err(AsrRunError::Retry(format!("音频转写失败：{error}"))),
+    };
+
+    // 记录本场转写时长（分钟向上取整）。
+    let minutes = (captured.duration_ms.max(1) as u64).div_ceil(60_000);
+    status.asr_minutes_used = status.asr_minutes_used.saturating_add(minutes);
+
+    if transcription.segments.is_empty() {
+        status.stage = PipelineStageState::Idle;
+        status.last_error = None;
+        return Ok(false);
+    }
+
+    let batch = SubtitleBatch {
+        protocol_version: liveloom_contract::PROTOCOL_VERSION,
+        batch_id: uuid::Uuid::new_v4(),
+        room_id: live.room_id.to_string(),
+        streamer_uid: live.streamer_uid.clone(),
+        streamer_name: live.streamer_name.clone(),
+        title: live.title.clone(),
+        live_start_ms: live.live_start_ms,
+        window_start_ms: chunk_start_ms,
+        window_end_ms: chunk_end_ms,
+        segments: transcription.segments.clone(),
+    };
+    if let Err(error) = rt.store.with(|store| store.enqueue_subtitle_batch(&batch)) {
+        warn!(room = live.room_id, "字幕批次入队失败：{error:#}");
+        return Err(AsrRunError::Retry(format!("字幕批次入队失败：{error:#}")));
+    }
+    status.subtitles_produced = status
+        .subtitles_produced
+        .saturating_add(transcription.segments.len() as u64);
+    status.last_error = None;
+    status.stage = PipelineStageState::Idle;
+    {
+        let mut cache = locked(&rt.room_subtitles);
+        let list = cache.entry(live.room_id).or_default();
+        list.extend(transcription.segments.iter().cloned());
+        let cutoff = chunk_end_ms.saturating_sub(PIPELINE_SUBTITLE_WINDOW_MS);
+        list.retain(|segment| segment.end_ms >= cutoff);
+    }
+    Ok(true)
+}
+
+/// 自动 AI 分析失败的原因。
+enum AiRunError {
+    /// 自上次分析以来没有新的字幕或弹幕可分析（不算错误）。
+    NoContent,
+    /// 配置/接口/预算失败。
+    Skip(String),
+}
+
+/// 用「上次分析之后新产出的字幕 + 同窗口弹幕」做一次 AI 解析并入队报告。
+async fn run_ai_analysis(
+    rt: &RecorderRuntime,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+) -> Result<(), AiRunError> {
+    let settings = rt.settings();
+    let cfg = settings.pipeline.ai_analysis.clone();
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err(AiRunError::Skip(
+            "AI 解析已启用但尚未配置对话接口地址或模型".to_string(),
+        ));
+    }
+    let now = now_ms();
+    let since_ms = status.last_analysis_at_ms.unwrap_or(live.live_start_ms);
+    let subtitles: Vec<SubtitleSegment> = {
+        let cache = locked(&rt.room_subtitles);
+        cache
+            .get(&live.room_id)
+            .map(|list| {
+                list.iter()
+                    .filter(|segment| segment.end_ms > since_ms)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (window_start_ms, window_end_ms) = analysis_window(&subtitles, now, live.live_start_ms);
+    let danmaku: Vec<DanmakuContextItem> = {
+        let buffer = rt.danmaku_buffer(live.room_id);
+        let guard = buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .window(window_start_ms, window_end_ms, usize::MAX)
+            .into_iter()
+            .filter(|item| item.timestamp_ms > since_ms)
+            .collect()
+    };
+    if subtitles.is_empty() && danmaku.is_empty() {
+        return Err(AiRunError::NoContent);
+    }
+    let input = AnalysisInput {
+        room_id: live.room_id.to_string(),
+        streamer_uid: live.streamer_uid.clone(),
+        streamer_name: live.streamer_name.clone(),
+        title: live.title.clone(),
+        live_start_ms: live.live_start_ms,
+        window_start_ms,
+        window_end_ms,
+        subtitles,
+        danmaku,
+    };
+    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
+    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
+        .map_err(|error| AiRunError::Skip(format!("AI 接口配置无效：{error}")))?;
+    status.stage = PipelineStageState::Analyzing;
+    let _ = rt
+        .store
+        .with(|store| store.save_pipeline_status(&status.room_id, status));
+    match analyzer::analyze(&input, &client, &cfg, status.chat_tokens_used).await {
+        Ok(outcome) => {
+            if let Err(error) = rt
+                .store
+                .with(|store| store.enqueue_ai_analysis(&outcome.report))
+            {
+                return Err(AiRunError::Skip(format!("分析报告入队失败：{error:#}")));
+            }
+            status.reports_produced = status.reports_produced.saturating_add(1);
+            status.chat_tokens_used = status.chat_tokens_used.saturating_add(outcome.tokens_used);
+            status.last_analysis_at_ms = Some(now_ms());
+            status.stage = PipelineStageState::Idle;
+            status.last_error = None;
+            Ok(())
+        }
+        Err(error) => Err(AiRunError::Skip(error.to_string())),
     }
 }
 
@@ -426,6 +921,8 @@ pub struct RoomView {
     pub next_retry_at_ms: Option<i64>,
     pub audio_subtitle_enabled: Option<bool>,
     pub ai_analysis_enabled: Option<bool>,
+    /// Stage 2 流水线的实时状态快照（没有运行过则是 `None`）。
+    pub pipeline: Option<RoomPipelineStatus>,
     pub created_at_ms: i64,
 }
 
@@ -487,6 +984,50 @@ pub struct StatusView {
     pub queue: serde_json::Value,
     pub accounts_summary: AccountsSummary,
     pub rooms_summary: RoomsSummary,
+    /// Stage 2 各房间流水线状态快照。
+    pub pipeline_rooms: Vec<RoomPipelineStatus>,
+}
+
+/// `POST /api/v1/pipeline/test-asr` 的请求体：全部可省略，省略的沿用已保存配置。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PipelineAsrTestRequest {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+}
+
+/// `POST /api/v1/pipeline/test-ai` 的请求体。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PipelineAiTestRequest {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// 模型接口连通性测试的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PipelineTestOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
+/// `POST /api/v1/rooms/{room_id}/analyze-now` 的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnalyzeNowOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub report_summary: Option<String>,
 }
 
 /// `POST /api/v1/accounts/qr/start` 的响应。
@@ -629,8 +1170,27 @@ pub struct RecorderRuntime {
     /// 上次探测 ffmpeg 用的路径，变了才重新探测。
     ffmpeg_checked: Mutex<String>,
     ffmpeg_available: AtomicBool,
+    /// 每个房间最近弹幕的环形缓冲，AI 分析按时间窗口取上下文。
+    room_danmaku: Mutex<HashMap<u64, Arc<Mutex<RecentDanmaku>>>>,
+    /// 每个房间最近的字幕分段（Stage 2 AI 分析用）。
+    room_subtitles: Mutex<HashMap<u64, Vec<SubtitleSegment>>>,
+    /// 每个房间最近一次确认的开播锚点（Unix 毫秒），供「立即解析」使用。
+    room_anchor: Mutex<HashMap<u64, i64>>,
+    /// 每个房间的 Stage 2 流水线后台任务。
+    pipeline_tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
+    /// 串行化手动「立即解析」，避免连点重复计费。
+    analyze_gate: tokio::sync::Mutex<()>,
     started_at: Instant,
 }
+
+/// Stage 2 流水线：未开播时的轮询间隔。
+const PIPELINE_IDLE_POLL: Duration = Duration::from_secs(15);
+/// 达到预算/配置缺失等「不必立刻重试」的情况时，隔多久再看一眼。
+const PIPELINE_SKIP_DELAY: Duration = Duration::from_secs(60);
+/// 仅开启 AI 分析（没有音频转字幕）时，纯弹幕分析的间隔。
+const PIPELINE_DANMAKU_ONLY_INTERVAL: Duration = Duration::from_secs(60);
+/// 字幕缓存与 AI 分析窗口的最大回溯时长。
+const PIPELINE_SUBTITLE_WINDOW_MS: i64 = 15 * 60_000;
 
 /// 拿锁。临界区里的数据结构在任何退出路径上都保持完整，所以中毒后直接继续用：
 /// 一次 panic 不应该让整个控制台从此打不开。
@@ -682,6 +1242,11 @@ impl RecorderRuntime {
             background: Mutex::new(Vec::new()),
             ffmpeg_checked: Mutex::new(String::new()),
             ffmpeg_available: AtomicBool::new(false),
+            room_danmaku: Mutex::new(HashMap::new()),
+            room_subtitles: Mutex::new(HashMap::new()),
+            room_anchor: Mutex::new(HashMap::new()),
+            pipeline_tasks: Mutex::new(HashMap::new()),
+            analyze_gate: tokio::sync::Mutex::new(()),
             started_at: Instant::now(),
         });
         let _ = runtime.me.set(Arc::downgrade(&runtime));
@@ -1686,14 +2251,21 @@ impl RecorderRuntime {
             .with(|store| store.managed_room(room_id))?
             .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
         self.stop_room_task(room_id);
+        if let Some(handle) = locked(&self.pipeline_tasks).remove(&room_id) {
+            handle.abort();
+        }
         let from_hub = room.source == room_source::HUB;
         self.store.with(|store| {
             store.delete_managed_room(room_id)?;
             if from_hub {
                 store.tombstone_room(room_id)?;
             }
-            store.clear_capture_status(&room_id.to_string())
+            store.clear_capture_status(&room_id.to_string())?;
+            store.delete_pipeline_status(&room_id.to_string())
         })?;
+        locked(&self.room_subtitles).remove(&room_id);
+        locked(&self.room_anchor).remove(&room_id);
+        locked(&self.room_danmaku).remove(&room_id);
         if from_hub {
             info!(
                 "已删除中心站下发的房间 {room_id}；之后的默认房间同步不会再加回来，需要恢复请手动添加"
@@ -1774,11 +2346,18 @@ impl RecorderRuntime {
     pub fn rooms_view(&self) -> Result<Vec<RoomView>> {
         let rows = self.store.with(|store| store.managed_rooms())?;
         let statuses = self.store.with(|store| store.capture_statuses())?;
+        let pipelines: HashMap<String, RoomPipelineStatus> = self
+            .store
+            .with(|store| store.list_pipeline_statuses())?
+            .into_iter()
+            .map(|status| (status.room_id.clone(), status))
+            .collect();
         let assigned = assigned_uids(&self.inner);
         rows.into_iter()
             .map(|row| {
                 let uid = assigned.get(&row.room_id).copied();
-                room_view(row, uid, &statuses)
+                let pipeline = pipelines.get(&row.room_id.to_string()).cloned();
+                room_view(row, uid, &statuses, pipeline)
             })
             .collect()
     }
@@ -1789,8 +2368,11 @@ impl RecorderRuntime {
             .with(|store| store.managed_room(room_id))?
             .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
         let statuses = self.store.with(|store| store.capture_statuses())?;
+        let pipeline = self
+            .store
+            .with(|store| store.load_pipeline_status(&room_id.to_string()))?;
         let assigned = assigned_uids(&self.inner).get(&room_id).copied();
-        room_view(row, assigned, &statuses).map_err(RuntimeError::from)
+        room_view(row, assigned, &statuses, pipeline).map_err(RuntimeError::from)
     }
 
     // -----------------------------------------------------------------
@@ -2123,12 +2705,449 @@ impl RecorderRuntime {
     }
 
     // -----------------------------------------------------------------
+    // Stage 2：音频转字幕 + 字幕/弹幕 AI 分析
+    // -----------------------------------------------------------------
+
+    /// 取（或建）某个房间的弹幕环形缓冲。
+    fn danmaku_buffer(&self, room_id: u64) -> Arc<Mutex<RecentDanmaku>> {
+        let mut map = locked(&self.room_danmaku);
+        map.entry(room_id)
+            .or_insert_with(|| Arc::new(Mutex::new(RecentDanmaku::default())))
+            .clone()
+    }
+
+    /// 按当前设置与房间覆盖，拉起 / 停掉各房间的 Stage 2 流水线任务。
+    fn sync_pipeline_tasks(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let Some(this) = self.handle() else {
+            return;
+        };
+        let settings = self.settings();
+        let rooms = match self.store.with(|store| store.managed_rooms()) {
+            Ok(rooms) => rooms,
+            Err(error) => {
+                warn!("读取房间列表失败，无法同步流水线任务：{error:#}");
+                return;
+            }
+        };
+        let (assignments, sessions): (HashMap<u64, u64>, HashMap<u64, Session>) = {
+            let inner = locked(&self.inner);
+            (
+                inner
+                    .tasks
+                    .iter()
+                    .map(|(room, slot)| (*room, slot.uid))
+                    .collect(),
+                inner
+                    .sessions
+                    .iter()
+                    .map(|(uid, slot)| (*uid, slot.session.clone()))
+                    .collect(),
+            )
+        };
+        let mut pipeline_tasks = locked(&self.pipeline_tasks);
+        pipeline_tasks.retain(|_, handle| !handle.is_finished());
+
+        let room_ids: HashSet<u64> = rooms.iter().map(|room| room.room_id).collect();
+        let stale: Vec<u64> = pipeline_tasks
+            .keys()
+            .copied()
+            .filter(|room_id| !room_ids.contains(room_id))
+            .collect();
+        for room_id in stale {
+            if let Some(handle) = pipeline_tasks.remove(&room_id) {
+                handle.abort();
+            }
+        }
+
+        for room in &rooms {
+            let (asr_on, ai_on) = effective_pipeline(&settings, room);
+            let wants_task = room.enabled && (asr_on || ai_on);
+            let room_key = room.room_id.to_string();
+            let mut status = self
+                .store
+                .with(|store| store.load_pipeline_status(&room_key))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| RoomPipelineStatus::new(&room_key));
+            let mut changed = false;
+            if status.audio_subtitle_active != asr_on {
+                status.audio_subtitle_active = asr_on;
+                changed = true;
+            }
+            if status.ai_analysis_active != ai_on {
+                status.ai_analysis_active = ai_on;
+                changed = true;
+            }
+            if !wants_task
+                && (status.stage != PipelineStageState::Idle || status.last_error.is_some())
+            {
+                status.stage = PipelineStageState::Idle;
+                status.last_error = None;
+                changed = true;
+            }
+            if changed {
+                let _ = self
+                    .store
+                    .with(|store| store.save_pipeline_status(&room_key, &status));
+            }
+            if !wants_task {
+                if let Some(handle) = pipeline_tasks.remove(&room.room_id) {
+                    handle.abort();
+                }
+                continue;
+            }
+            if sessions.is_empty() || pipeline_tasks.contains_key(&room.room_id) {
+                continue;
+            }
+            let session = assignments
+                .get(&room.room_id)
+                .and_then(|uid| sessions.get(uid))
+                .cloned()
+                .or_else(|| sessions.values().next().cloned());
+            let Some(session) = session else {
+                continue;
+            };
+            let weak = Arc::downgrade(&this);
+            let state_dir = self.state_dir.clone();
+            let room_id = room.room_id;
+            let handle = tokio::spawn(pipeline_room_loop(weak, state_dir, session, room_id));
+            pipeline_tasks.insert(room_id, handle);
+        }
+    }
+
+    /// 测试 ASR 接口连通性。请求里的非空字段覆盖已保存配置，方便先测再存。
+    pub async fn test_asr_endpoint(&self, request: PipelineAsrTestRequest) -> PipelineTestOutcome {
+        let saved = self.settings().pipeline.audio_subtitle;
+        let base_url = non_empty(&request.base_url)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.base_url.trim().to_string());
+        let model = non_empty(&request.model)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.model.trim().to_string());
+        let api_key = match non_empty(&request.api_key) {
+            Some(key) => Secret::from_raw(key),
+            None => saved.api_key.clone(),
+        };
+        let ffmpeg_path = non_empty(&request.ffmpeg_path)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.ffmpeg_path.trim().to_string());
+        if base_url.is_empty() {
+            return PipelineTestOutcome {
+                ok: false,
+                message: "尚未填写 ASR 接口地址（Base URL），例如 https://api.openai.com/v1"
+                    .to_string(),
+                latency_ms: 0,
+            };
+        }
+        if model.is_empty() {
+            return PipelineTestOutcome {
+                ok: false,
+                message: "尚未填写转写模型名称（model）".to_string(),
+                latency_ms: 0,
+            };
+        }
+        let endpoint = Endpoint::new(&base_url, &model).with_key(api_key);
+        let client = match OpenAiModelClient::new(endpoint, probe_client_options()) {
+            Ok(client) => client,
+            Err(error) => {
+                return PipelineTestOutcome {
+                    ok: false,
+                    message: format!("ASR 接口配置无效：{error}"),
+                    latency_ms: 0,
+                };
+            }
+        };
+        let ffmpeg_probe = ffmpeg_path.clone();
+        let ffmpeg_check = tokio::task::spawn_blocking(move || detect_ffmpeg(&ffmpeg_probe)).await;
+        let ffmpeg_ok = ffmpeg_check.unwrap_or(false);
+        let started = Instant::now();
+        let probe = client.probe_asr_endpoint().await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match probe {
+            Ok(status) => {
+                if !ffmpeg_ok {
+                    return PipelineTestOutcome {
+                        ok: false,
+                        message: format!(
+                            "ASR 接口可达（HTTP {status}），但未找到可用的 ffmpeg（{ffmpeg_path}）：安装 ffmpeg 或在设置中填写 ffmpeg_path 后才能抓音频转写"
+                        ),
+                        latency_ms,
+                    };
+                }
+                let note = if status == 404 {
+                    "服务未提供 /models 接口（属正常情况）"
+                } else {
+                    "鉴权通过"
+                };
+                PipelineTestOutcome {
+                    ok: true,
+                    message: format!("ASR 接口连接成功（{note}，模型 {model}）"),
+                    latency_ms,
+                }
+            }
+            Err(error) => PipelineTestOutcome {
+                ok: false,
+                message: format!("ASR 接口连接失败：{error}"),
+                latency_ms,
+            },
+        }
+    }
+
+    /// 测试 AI 对话接口连通性。请求里的非空字段覆盖已保存配置。
+    pub async fn test_ai_endpoint(&self, request: PipelineAiTestRequest) -> PipelineTestOutcome {
+        let saved = self.settings().pipeline.ai_analysis;
+        let base_url = non_empty(&request.base_url)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.base_url.trim().to_string());
+        let model = non_empty(&request.model)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.model.trim().to_string());
+        let api_key = match non_empty(&request.api_key) {
+            Some(key) => Secret::from_raw(key),
+            None => saved.api_key.clone(),
+        };
+        if base_url.is_empty() {
+            return PipelineTestOutcome {
+                ok: false,
+                message: "尚未填写 AI 接口地址（Base URL），例如 https://api.openai.com/v1"
+                    .to_string(),
+                latency_ms: 0,
+            };
+        }
+        if model.is_empty() {
+            return PipelineTestOutcome {
+                ok: false,
+                message: "尚未填写对话模型名称（model）".to_string(),
+                latency_ms: 0,
+            };
+        }
+        let endpoint = Endpoint::new(&base_url, &model).with_key(api_key);
+        let client = match OpenAiModelClient::new(endpoint, probe_client_options()) {
+            Ok(client) => client,
+            Err(error) => {
+                return PipelineTestOutcome {
+                    ok: false,
+                    message: format!("AI 接口配置无效：{error}"),
+                    latency_ms: 0,
+                };
+            }
+        };
+        let probe = client.probe_chat_report().await;
+        PipelineTestOutcome {
+            ok: probe.ok,
+            message: if probe.ok {
+                format!("AI 对话接口连接成功：{}", probe.message)
+            } else {
+                format!("AI 对话接口连接失败：{}", probe.message)
+            },
+            latency_ms: probe.latency_ms,
+        }
+    }
+
+    /// 立即对某个房间当前已有的字幕与弹幕做一次 AI 解析。
+    pub async fn analyze_room_now(&self, room_id: u64) -> Result<AnalyzeNowOutcome, RuntimeError> {
+        let room = self
+            .store
+            .with(|store| store.managed_room(room_id))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("房间 {room_id} 不存在")))?;
+        let settings = self.settings();
+        let ai_on = room
+            .ai_analysis_enabled
+            .unwrap_or(settings.pipeline.ai_analysis.enabled);
+        if !ai_on {
+            return Ok(AnalyzeNowOutcome {
+                ok: false,
+                message: "这个房间未启用 AI 解析：请先在「节点与管线设置」打开全局开关，或在房间管线设置里单独开启"
+                    .to_string(),
+                report_summary: None,
+            });
+        }
+        let config = settings.pipeline.ai_analysis.clone();
+        if config.base_url.trim().is_empty() || config.model.trim().is_empty() {
+            return Ok(AnalyzeNowOutcome {
+                ok: false,
+                message: "AI 解析已启用但尚未配置对话接口地址或模型，请先到「节点与管线设置」填写"
+                    .to_string(),
+                report_summary: None,
+            });
+        }
+
+        let session = self.session_for_room_or_any(room_id);
+        let mut live_start_ms = locked(&self.room_anchor).get(&room_id).copied();
+        let mut streamer_uid = non_empty(&room.streamer_uid).map(str::to_string);
+        let mut streamer_name = room.streamer_name.clone().unwrap_or_default();
+        let mut title = room.title.clone().unwrap_or_default();
+        if let Some(session) = session {
+            if let Ok(Ok(Some(live))) =
+                tokio::time::timeout(Duration::from_secs(8), fetch_live_room(&session, room_id))
+                    .await
+            {
+                live_start_ms = Some(live.live_start_ms);
+                if !live.streamer_uid.trim().is_empty() {
+                    streamer_uid = Some(live.streamer_uid);
+                }
+                if !live.streamer_name.trim().is_empty() {
+                    streamer_name = live.streamer_name;
+                }
+                if !live.title.trim().is_empty() {
+                    title = live.title;
+                }
+            }
+        }
+        let (Some(live_start_ms), Some(streamer_uid)) = (live_start_ms, streamer_uid) else {
+            return Ok(AnalyzeNowOutcome {
+                ok: false,
+                message: "暂时拿不到这场直播的开播时间与主播信息（房间可能未开播且没有登录账号），请等开播后再试"
+                    .to_string(),
+                report_summary: None,
+            });
+        };
+
+        let now = now_ms();
+        let subtitles: Vec<SubtitleSegment> = {
+            let cache = locked(&self.room_subtitles);
+            let cutoff = now - PIPELINE_SUBTITLE_WINDOW_MS;
+            cache
+                .get(&room_id)
+                .map(|list| {
+                    list.iter()
+                        .filter(|segment| segment.end_ms >= cutoff)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let (window_start_ms, window_end_ms) = analysis_window(&subtitles, now, live_start_ms);
+        let danmaku: Vec<DanmakuContextItem> = {
+            let buffer = self.danmaku_buffer(room_id);
+            let guard = buffer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.window(window_start_ms, window_end_ms, usize::MAX)
+        };
+        if subtitles.is_empty() && danmaku.is_empty() {
+            return Ok(AnalyzeNowOutcome {
+                ok: false,
+                message: "这个房间还没有可分析的字幕或弹幕，请等开播并录制一会儿后再试".to_string(),
+                report_summary: None,
+            });
+        }
+
+        let input = AnalysisInput {
+            room_id: room_id.to_string(),
+            streamer_uid,
+            streamer_name,
+            title,
+            live_start_ms,
+            window_start_ms,
+            window_end_ms,
+            subtitles,
+            danmaku,
+        };
+        let endpoint =
+            Endpoint::new(&config.base_url, &config.model).with_key(config.api_key.clone());
+        let client = match OpenAiModelClient::new(endpoint, ClientOptions::default()) {
+            Ok(client) => client,
+            Err(error) => {
+                return Ok(AnalyzeNowOutcome {
+                    ok: false,
+                    message: format!("AI 接口配置无效：{error}"),
+                    report_summary: None,
+                });
+            }
+        };
+
+        let _gate = self.analyze_gate.lock().await;
+        let room_key = room_id.to_string();
+        let mut status = self
+            .store
+            .with(|store| store.load_pipeline_status(&room_key))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| RoomPipelineStatus::new(&room_key));
+        status.reset_for_session_if_needed(live_start_ms);
+        status.ai_analysis_active = true;
+        status.stage = PipelineStageState::Analyzing;
+        let _ = self
+            .store
+            .with(|store| store.save_pipeline_status(&room_key, &status));
+
+        match analyzer::analyze(&input, &client, &config, status.chat_tokens_used).await {
+            Ok(outcome) => {
+                if let Err(error) = self
+                    .store
+                    .with(|store| store.enqueue_ai_analysis(&outcome.report))
+                {
+                    status.stage = PipelineStageState::Error;
+                    status.last_error = Some(format!("分析报告入队失败：{error:#}"));
+                    let _ = self
+                        .store
+                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    return Ok(AnalyzeNowOutcome {
+                        ok: false,
+                        message: status.last_error.clone().unwrap_or_default(),
+                        report_summary: None,
+                    });
+                }
+                status.reports_produced = status.reports_produced.saturating_add(1);
+                status.chat_tokens_used =
+                    status.chat_tokens_used.saturating_add(outcome.tokens_used);
+                status.last_analysis_at_ms = Some(now_ms());
+                status.stage = PipelineStageState::Idle;
+                status.last_error = None;
+                let _ = self
+                    .store
+                    .with(|store| store.save_pipeline_status(&room_key, &status));
+                info!(room = room_id, "已完成一次手动 AI 解析");
+                Ok(AnalyzeNowOutcome {
+                    ok: true,
+                    message: "解析完成".to_string(),
+                    report_summary: Some(outcome.report.summary),
+                })
+            }
+            Err(error) => {
+                status.stage = PipelineStageState::Error;
+                status.last_error = Some(error.to_string());
+                let _ = self
+                    .store
+                    .with(|store| store.save_pipeline_status(&room_key, &status));
+                Ok(AnalyzeNowOutcome {
+                    ok: false,
+                    message: error.to_string(),
+                    report_summary: None,
+                })
+            }
+        }
+    }
+
+    /// 取某房间当前分配的账号会话；没有就用任意一个可用会话。
+    fn session_for_room_or_any(&self, room_id: u64) -> Option<Session> {
+        let inner = locked(&self.inner);
+        inner
+            .tasks
+            .get(&room_id)
+            .and_then(|slot| inner.sessions.get(&slot.uid))
+            .map(|slot| slot.session.clone())
+            .or_else(|| {
+                inner
+                    .sessions
+                    .values()
+                    .next()
+                    .map(|slot| slot.session.clone())
+            })
+    }
+
+    // -----------------------------------------------------------------
     // 状态与补传
     // -----------------------------------------------------------------
 
     pub fn status_view(&self) -> Result<StatusView> {
         let queue = self.store.with(|store| store.status())?;
         let rooms = self.rooms_view()?;
+        let pipeline_rooms = self.store.with(|store| store.list_pipeline_statuses())?;
         Ok(StatusView {
             running: !self.is_shutting_down(),
             pid: std::process::id(),
@@ -2140,6 +3159,7 @@ impl RecorderRuntime {
             queue,
             accounts_summary: self.accounts_view()?.summary(),
             rooms_summary: RoomsSummary::from_rooms(&rooms),
+            pipeline_rooms,
         })
     }
 
@@ -2173,6 +3193,9 @@ impl RecorderRuntime {
             let _ = self
                 .store
                 .with(|store| capture::save_status(store, room, Phase::Stopped, None));
+        }
+        for (_, handle) in locked(&self.pipeline_tasks).drain() {
+            handle.abort();
         }
         for handle in locked(&self.background).drain(..) {
             handle.abort();
@@ -2253,14 +3276,16 @@ impl RecorderRuntime {
             newly_waiting.sort_unstable();
             info!("房间 {newly_waiting:?} 暂无可用账号，已进入等待队列；登录账号后会自动开录");
         }
+        self.sync_pipeline_tasks();
     }
 
     /// 起一个房间的录制任务。
     fn launch_room(&self, this: &Arc<Self>, room_id: u64, uid: u64, epoch: u64, session: Session) {
         let weak = Arc::downgrade(this);
         let state = self.state_dir.clone();
+        let recent = self.danmaku_buffer(room_id);
         let handle = tokio::spawn(async move {
-            let result = room_loop(state, session, room_id).await;
+            let result = room_loop_with_recent(state, session, room_id, recent).await;
             // 运行时已经没了就没什么可上报的。
             let Some(runtime) = weak.upgrade() else {
                 return;
@@ -2545,6 +3570,7 @@ fn room_view(
     row: ManagedRoom,
     assigned_uid: Option<u64>,
     statuses: &[serde_json::Value],
+    pipeline: Option<RoomPipelineStatus>,
 ) -> Result<RoomView> {
     let room_key = serde_json::Value::String(row.room_id.to_string());
     let live = statuses.iter().find(|status| status["room_id"] == room_key);
@@ -2583,6 +3609,7 @@ fn room_view(
         next_retry_at_ms,
         audio_subtitle_enabled: row.audio_subtitle_enabled,
         ai_analysis_enabled: row.ai_analysis_enabled,
+        pipeline,
         created_at_ms: row.created_at_ms,
     })
 }
