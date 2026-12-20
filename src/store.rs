@@ -1038,6 +1038,15 @@ pub struct ManagedRoom {
     pub updated_at_ms: i64,
 }
 
+/// 通过中心站账号登录绑定设备后保存的元信息（真实凭据在 `node_token`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundDevice {
+    pub id: String,
+    pub name: String,
+    pub account_username: String,
+    pub bound_at_ms: i64,
+}
+
 /// 运行时设置：控制台「设置」页看到的那一份。
 ///
 /// 故意**不**实现 `Serialize`：里面有 [`Secret`]。对外一律用
@@ -1055,6 +1064,8 @@ pub struct RuntimeSettings {
     pub hub_default_rooms_enabled: bool,
     pub sync_interval_secs: u64,
     pub pipeline: PipelineConfig,
+    /// 用中心站账号登录绑定的设备信息；手动填写令牌或来源为环境变量时为 `None`。
+    pub bound_device: Option<BoundDevice>,
 }
 
 impl Default for RuntimeSettings {
@@ -1067,6 +1078,7 @@ impl Default for RuntimeSettings {
             hub_default_rooms_enabled: true,
             sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
             pipeline: PipelineConfig::default(),
+            bound_device: None,
         }
     }
 }
@@ -1088,6 +1100,8 @@ struct SettingsRow {
     sync_interval_secs: u64,
     #[serde(default)]
     pipeline: StoredPipeline,
+    #[serde(default)]
+    bound_device: Option<BoundDevice>,
 }
 
 impl Default for SettingsRow {
@@ -1106,6 +1120,7 @@ impl From<RuntimeSettings> for SettingsRow {
             hub_default_rooms_enabled: settings.hub_default_rooms_enabled,
             sync_interval_secs: settings.sync_interval_secs,
             pipeline: settings.pipeline.into(),
+            bound_device: settings.bound_device,
         }
     }
 }
@@ -1120,6 +1135,7 @@ impl From<SettingsRow> for RuntimeSettings {
             hub_default_rooms_enabled: row.hub_default_rooms_enabled,
             sync_interval_secs: row.sync_interval_secs,
             pipeline: row.pipeline.into(),
+            bound_device: row.bound_device,
         }
     }
 }
@@ -1576,6 +1592,12 @@ mod tests {
                     ..Default::default()
                 },
             },
+            bound_device: Some(BoundDevice {
+                id: "0b3a1d5e-0000-4000-8000-000000000001".into(),
+                name: "家里的主机".into(),
+                account_username: "helper".into(),
+                bound_at_ms: 1_800_000_000_000,
+            }),
         }
     }
 

@@ -39,7 +39,8 @@ use crate::{
     logs::{self, LogBuffer},
     pipeline::Secret,
     runtime::{
-        AccountView, RecorderRuntime, RoomPatch, RoomView, RuntimeError, SettingsPatch, StatusView,
+        AccountView, HubDeviceLoginRequest, RecorderRuntime, RoomPatch, RoomView, RuntimeError,
+        SettingsPatch, StatusView,
     },
     tray,
 };
@@ -275,6 +276,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/settings", get(get_settings).put(put_settings))
         .route("/hub/test", post(hub_test))
         .route("/hub/sync", post(hub_sync))
+        .route("/hub/device-login", post(hub_device_login))
         .route("/accounts", get(list_accounts))
         // 静态路径 `/accounts/qr/…` 优先于 `/accounts/{uid}`，两者互不干扰。
         .route("/accounts/qr/start", post(qr_start))
@@ -430,6 +432,17 @@ async fn hub_sync(State(state): State<SharedState>) -> Result<Json<serde_json::V
         "message": outcome.message,
         "synced_count": outcome.synced_count,
     })))
+}
+
+async fn hub_device_login(
+    State(state): State<SharedState>,
+    body: Result<Json<HubDeviceLoginRequest>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request = parse_body(body)?;
+    let view = state.runtime.bind_hub_device(request).await?;
+    Ok(Json(
+        serde_json::to_value(view).map_err(anyhow::Error::from)?,
+    ))
 }
 
 async fn list_accounts(

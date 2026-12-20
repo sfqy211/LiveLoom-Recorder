@@ -1342,3 +1342,183 @@ async fn analyze_now_explains_preconditions_and_status_exposes_pipeline() {
     assert_eq!(off["room"]["pipeline"]["ai_analysis_active"], false);
     console.close().await;
 }
+
+/// 假中心站的录制端账号登录接口：按用户名模拟成功与各种错误。
+fn recorder_login_router(captured: Arc<Mutex<Vec<Value>>>) -> Router {
+    Router::new()
+        .route("/api/v1/recorder/login", post(recorder_login))
+        .with_state(captured)
+}
+
+async fn recorder_login(
+    State(captured): State<Arc<Mutex<Vec<Value>>>>,
+    Json(body): Json<Value>,
+) -> Response {
+    captured.lock().unwrap().push(body.clone());
+    let username = body["username"].as_str().unwrap_or("");
+    match username {
+        "badpass" => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response(),
+        "badinvite" => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response()
+        }
+        "taken" => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "username taken" })),
+        )
+            .into_response(),
+        "x" => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "invalid username" })),
+        )
+            .into_response(),
+        "helper" => {
+            let token = format!("lln_{}", "a1b2c3d4".repeat(8));
+            Json(json!({
+                "id": "0b3a1d5e-0000-4000-8000-000000000001",
+                "name": body["device_name"],
+                "created_at_ms": 1_800_000_000_000i64,
+                "revoked_at_ms": null,
+                "token": token
+            }))
+            .into_response()
+        }
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        )
+            .into_response(),
+    }
+}
+
+#[tokio::test]
+async fn hub_device_login_binds_account_and_clears_on_manual_credential_change() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let hub = TestServer::start(recorder_login_router(captured.clone())).await;
+    let console = Console::start(None, None).await;
+    let client = console.anonymous();
+
+    // 参数缺失时在后端先拦下（中文原因，不发起网络请求）。
+    let missing = client
+        .post_json(
+            "/api/v1/hub/device-login",
+            json!({"server_url": "", "username": "helper", "password": "test-device-password", "device_name": "家里的主机"}),
+        )
+        .await
+        .error(StatusCode::BAD_REQUEST);
+    assert!(missing.contains("中心站地址"), "{missing}");
+    let missing_name = client
+        .post_json(
+            "/api/v1/hub/device-login",
+            json!({"server_url": hub.url(), "username": "helper", "password": "test-device-password", "device_name": "  "}),
+        )
+        .await
+        .error(StatusCode::BAD_REQUEST);
+    assert!(missing_name.contains("设备名称"), "{missing_name}");
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "invalid input must not reach the center"
+    );
+
+    // 成功绑定：自动保存中心站地址、设备凭据与绑定元信息。
+    let bound = client
+        .post_json(
+            "/api/v1/hub/device-login",
+            json!({
+                "server_url": format!("{}/", hub.url()),
+                "username": "helper",
+                "password": "test-device-password",
+                "device_name": "家里的主机",
+                "invitation": "invite-code"
+            }),
+        )
+        .await
+        .ok();
+    assert_eq!(bound["server_url"], hub.url());
+    assert_eq!(bound["token_configured"], true);
+    assert_eq!(bound["token_masked"], "lln_****c3d4");
+    assert_eq!(
+        bound["device"]["id"],
+        "0b3a1d5e-0000-4000-8000-000000000001"
+    );
+    assert_eq!(bound["device"]["name"], "家里的主机");
+    assert_eq!(bound["device"]["account_username"], "helper");
+    assert!(bound["device"]["bound_at_ms"].is_i64());
+    let raw = bound.to_string();
+    assert!(
+        !raw.contains(&"a1b2c3d4".repeat(8)),
+        "device token leaked: {raw}"
+    );
+    assert!(
+        !raw.contains("test-device-password"),
+        "password leaked: {raw}"
+    );
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["username"], "helper");
+    assert_eq!(requests[0]["device_name"], "家里的主机");
+    assert_eq!(requests[0]["invitation"], "invite-code");
+    assert!(requests[0].get("password").is_some());
+
+    // 已保存：GET /settings 也带上绑定信息。
+    let saved = client.get("/api/v1/settings").await.ok();
+    assert_eq!(saved["device"]["name"], "家里的主机");
+    assert_eq!(saved["server_url"], hub.url());
+
+    // 常见失败原因翻译成可读的中文（不暴露密码或令牌）。
+    for (username, expected) in [
+        ("badpass", "账号或密码错误"),
+        ("badinvite", "邀请码"),
+        ("taken", "已被注册"),
+        ("x", "用户名不合法"),
+    ] {
+        let error = client
+            .post_json(
+                "/api/v1/hub/device-login",
+                json!({"server_url": hub.url(), "username": username, "password": "test-device-password", "device_name": "测试机"}),
+            )
+            .await
+            .error(StatusCode::BAD_REQUEST);
+        assert!(error.contains(expected), "{username}: {error}");
+        assert!(
+            !error.contains("test-device-password"),
+            "password leaked: {error}"
+        );
+    }
+
+    // 手动清掉令牌后，之前的绑定元信息不再保留。
+    let cleared = client
+        .put_json("/api/v1/settings", json!({ "clear_node_token": true }))
+        .await
+        .ok();
+    assert_eq!(cleared["token_configured"], false);
+    assert!(cleared["device"].is_null(), "{cleared}");
+
+    // 重新绑定后手动改中心站地址也会清掉旧的设备归属。
+    let rebound = client
+        .post_json(
+            "/api/v1/hub/device-login",
+            json!({
+                "server_url": hub.url(),
+                "username": "helper",
+                "password": "test-device-password",
+                "device_name": "家里的主机"
+            }),
+        )
+        .await
+        .ok();
+    assert_eq!(rebound["device"]["name"], "家里的主机");
+    let moved = client
+        .put_json(
+            "/api/v1/settings",
+            json!({ "server_url": "http://127.0.0.1:9" }),
+        )
+        .await
+        .ok();
+    assert!(moved["device"].is_null(), "{moved}");
+
+    console.close().await;
+}

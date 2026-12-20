@@ -50,7 +50,9 @@ use crate::{
     asr::{self, AudioCaptureRequest, ClientOptions, Endpoint, OpenAiModelClient, TempAudioFile},
     bilibili::{self, AccountFailure, Session},
     capture::{self, Capture, Phase, RecentDanmaku},
-    hub::{HubClient, HubDefaultRoom, HubEndpoint, RoomsResponse},
+    hub::{
+        device_login, DeviceLoginCredentials, HubClient, HubDefaultRoom, HubEndpoint, RoomsResponse,
+    },
     pipeline::{
         detect_ffmpeg, DanmakuContextItem, PipelineStageState, RoomPipelineStatus, Secret,
         SubtitleBatch, SubtitleSegment,
@@ -58,7 +60,7 @@ use crate::{
     scheduler::{self, Health, Scheduler},
     store::{
         account_source, ensure_private_dir, now_ms, room_source, write_private_file, AccountStatus,
-        ManagedAccount, ManagedRoom, RuntimeSettings, SharedStore, Store,
+        BoundDevice, ManagedAccount, ManagedRoom, RuntimeSettings, SharedStore, Store,
     },
     uploader::Uploader,
 };
@@ -725,6 +727,8 @@ pub struct SettingsView {
     pub hub_default_rooms_enabled: bool,
     pub sync_interval_secs: u64,
     pub pipeline: PipelineView,
+    /// 用中心站账号登录绑定设备后保存的信息；手工令牌或未绑定时为 `None`。
+    pub device: Option<BoundDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -791,6 +795,7 @@ impl From<&RuntimeSettings> for SettingsView {
                     max_chat_tokens_per_session: analysis.max_chat_tokens_per_session,
                 },
             },
+            device: settings.bound_device.clone(),
         }
     }
 }
@@ -986,6 +991,19 @@ pub struct StatusView {
     pub rooms_summary: RoomsSummary,
     /// Stage 2 各房间流水线状态快照。
     pub pipeline_rooms: Vec<RoomPipelineStatus>,
+}
+
+/// `POST /api/v1/hub/device-login` 的请求体：用中心站账号登录并绑定一台设备。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HubDeviceLoginRequest {
+    #[serde(default)]
+    pub server_url: Option<String>,
+    pub username: String,
+    pub password: String,
+    pub device_name: String,
+    /// 首次注册新账号时由超级管理员生成的邀请码；已有账号留空。
+    #[serde(default)]
+    pub invitation: Option<String>,
 }
 
 /// `POST /api/v1/pipeline/test-asr` 的请求体：全部可省略，省略的沿用已保存配置。
@@ -2379,6 +2397,89 @@ impl RecorderRuntime {
     // 中心站
     // -----------------------------------------------------------------
 
+    /// 用中心站账号登录并绑定一台设备：自动保存规范化后的中心站地址与签发的设备凭据。
+    ///
+    /// 首次注册贡献者账号需要 `invitation`；已有账号留空。每次成功登录都会在中心站
+    /// 新增一台设备，旧设备可在中心站「我的设备」里单独撤销。
+    pub async fn bind_hub_device(
+        &self,
+        request: HubDeviceLoginRequest,
+    ) -> Result<SettingsView, RuntimeError> {
+        let invalid = |message: String| RuntimeError::Invalid(message);
+        let server_url = request
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                invalid("请先填写中心站地址（HTTPS 地址，或本机回环 HTTP 地址）".to_string())
+            })?
+            .to_string();
+        let username = request.username.trim().to_string();
+        if username.is_empty() {
+            return Err(invalid("请填写中心站账号".to_string()));
+        }
+        if request.password.is_empty() {
+            return Err(invalid("请填写中心站账号密码".to_string()));
+        }
+        let device_name = request.device_name.trim().to_string();
+        if device_name.is_empty() {
+            return Err(invalid(
+                "请填写设备名称（用于在中心站「我的设备」里辨认这台机器）".to_string(),
+            ));
+        }
+        if device_name.chars().count() > 80 || device_name.chars().any(char::is_control) {
+            return Err(invalid(
+                "设备名称需为 1–80 个字符，且不能包含控制字符".to_string(),
+            ));
+        }
+        let invitation = request
+            .invitation
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let outcome = device_login(
+            &server_url,
+            &DeviceLoginCredentials {
+                username: username.clone(),
+                password: request.password,
+                device_name: device_name.clone(),
+                invitation,
+            },
+        )
+        .await
+        .map_err(invalid)?;
+
+        let mut settings = self.settings();
+        settings.server_url = Some(outcome.server_url);
+        settings.node_token = outcome.node_token;
+        settings.bound_device = Some(BoundDevice {
+            id: outcome.device_id.clone(),
+            name: outcome.device_name.clone(),
+            account_username: username.clone(),
+            bound_at_ms: now_ms(),
+        });
+        self.store
+            .with(|store| store.save_settings(&settings))
+            .map_err(RuntimeError::from)?;
+        {
+            let mut inner = locked(&self.inner);
+            inner.settings = settings.clone();
+        }
+        // 通知上传循环与同步循环重载配置：立刻换用新的中心站地址与设备凭据。
+        let _ = self.settings_tx.send(settings.clone());
+        self.reload_uploader();
+        self.note_hub_contact(true, None);
+        info!(
+            account = %username,
+            device = %outcome.device_name,
+            device_id = %outcome.device_id,
+            "已绑定中心站账号与设备，设备凭据已自动保存"
+        );
+        Ok(SettingsView::from(&settings))
+    }
+
     /// 测试与中心站的连接。
     pub async fn test_hub(&self) -> Result<HubTestOutcome, RuntimeError> {
         let settings = self.settings();
@@ -2552,6 +2653,7 @@ impl RecorderRuntime {
     ) -> Result<SettingsView, RuntimeError> {
         let invalid = |message: String| RuntimeError::Invalid(message);
         let mut settings = self.settings();
+        let before = settings.clone();
 
         if let Some(server) = &patch.server_url {
             // 空串表示清掉。
@@ -2661,6 +2763,13 @@ impl RecorderRuntime {
                     config.max_chat_tokens_per_session = value;
                 }
             }
+        }
+        // 手动改了地址或凭据：之前账号绑定设备的信息不再对应，清掉避免展示过期归属。
+        if settings.server_url != before.server_url
+            || settings.socket_path != before.socket_path
+            || settings.node_token != before.node_token
+        {
+            settings.bound_device = None;
         }
         settings.pipeline.validate().map_err(invalid)?;
         // 有效端点必须合法：宁可当场拒绝，也不要让上传器在后台悄悄罢工。

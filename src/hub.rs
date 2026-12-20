@@ -223,6 +223,173 @@ pub struct HubDefaultRoom {
     pub enabled: bool,
 }
 
+// ---------------------------------------------------------------------------
+// 中心站账号登录 / 设备绑定
+// ---------------------------------------------------------------------------
+
+/// 用中心站账号登录并绑定设备的凭据。
+///
+/// 故意不派生 `Debug`：`password` 不能出现在日志或错误信息里。
+#[derive(Clone)]
+pub struct DeviceLoginCredentials {
+    pub username: String,
+    pub password: String,
+    pub device_name: String,
+    /// 首次注册新账号时的邀请码（超级管理员签发，24 小时限用一次）。
+    pub invitation: Option<String>,
+}
+
+/// 登录并绑定设备的结果。
+#[derive(Clone, Debug)]
+pub struct DeviceLoginOutcome {
+    /// 规范化后的中心站地址。
+    pub server_url: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub created_at_ms: i64,
+    /// 中心站签发的节点设备凭据（`lln_…`）。只展示打码值，原始值存入设置的 `node_token`。
+    pub node_token: Secret,
+}
+
+/// `POST /api/v1/recorder/login`：用中心站账号登录，签发并返回一台新设备的凭据。
+///
+/// - 已有账号：`username` + `password` + `device_name`；
+/// - 首次注册贡献者账号：额外带上 `invitation`（由超级管理员在中心站管理端生成）。
+///
+/// 成功返回规范化后的 `server_url`（回环地址允许 HTTP，其余要求 HTTPS）。
+pub async fn device_login(
+    server_url: &str,
+    credentials: &DeviceLoginCredentials,
+) -> std::result::Result<DeviceLoginOutcome, String> {
+    let base = parse_server_url(server_url).map_err(|error| format!("{error:#}"))?;
+    let endpoint = HubEndpoint::Server(base);
+    let client = client_builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|error| format!("无法初始化 HTTP 客户端：{error}"))?;
+    let mut body = serde_json::json!({
+        "username": credentials.username.trim(),
+        "password": credentials.password,
+        "device_name": credentials.device_name.trim(),
+    });
+    if let Some(invitation) = credentials
+        .invitation
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        body["invitation"] = serde_json::json!(invitation);
+    }
+    let response = client
+        .post(endpoint.url("api/v1/recorder/login"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("无法连接中心站：{}", error.without_url()))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取中心站响应失败：{}", error.without_url()))?;
+    if !status.is_success() {
+        let detail = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                String::from_utf8_lossy(&bytes)
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect()
+            });
+        return Err(device_login_error(status, &detail));
+    }
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "中心站返回的登录响应不是合法 JSON".to_string())?;
+    let device_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "中心站登录响应缺少设备 id".to_string())?;
+    let token = value
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "中心站登录响应缺少设备凭据 token".to_string())?;
+    if !valid_device_token(token) {
+        return Err(
+            "中心站返回的设备凭据格式不正确（应以 lln_ 开头并包含 64 位十六进制）".to_string(),
+        );
+    }
+    let device_name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| credentials.device_name.trim())
+        .to_string();
+    Ok(DeviceLoginOutcome {
+        server_url: endpoint.describe(),
+        device_id: device_id.to_string(),
+        device_name,
+        created_at_ms: value
+            .get("created_at_ms")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        node_token: Secret::from_raw(token),
+    })
+}
+
+fn valid_device_token(token: &str) -> bool {
+    token.strip_prefix("lln_").is_some_and(|secret| {
+        secret.len() == 64 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// 把中心站 `/api/v1/recorder/login` 的失败状态翻译成中文原因。
+fn device_login_error(status: StatusCode, detail: &str) -> String {
+    let detail = detail.trim();
+    match status.as_u16() {
+        401 => "中心站账号或密码错误；如果刚修改过密码，请用新密码重新绑定".to_string(),
+        403 => {
+            if detail.is_empty() {
+                "邀请码无效、已被使用或已过期（仅首次注册新账号需要邀请码）".to_string()
+            } else {
+                format!("邀请码无效、已被使用或已过期（仅首次注册新账号需要邀请码）：{detail}")
+            }
+        }
+        409 => "该用户名已被注册；如果是已有账号，请清空邀请码后直接登录".to_string(),
+        422 => device_validation_message(detail),
+        _ => {
+            if detail.is_empty() {
+                format!("中心站拒绝绑定（HTTP {}）", status.as_u16())
+            } else {
+                format!("中心站拒绝绑定（HTTP {}）：{detail}", status.as_u16())
+            }
+        }
+    }
+}
+
+fn device_validation_message(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("invalid username") {
+        "用户名不合法：需要 2–40 个字符，只能包含字母、数字、-、_ 或 .".to_string()
+    } else if lower.contains("password") {
+        "密码长度不合法：需要 12–512 个字符".to_string()
+    } else if lower.contains("node name") {
+        "设备名称不合法：需要 1–80 个字符，不能包含控制字符".to_string()
+    } else if detail.is_empty() {
+        "中心站拒绝了请求参数：请检查账号格式、密码长度与设备名称".to_string()
+    } else {
+        format!("中心站拒绝了请求参数：{detail}")
+    }
+}
+
 fn default_true() -> bool {
     true
 }
