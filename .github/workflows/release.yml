@@ -210,7 +210,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, docker, windows, linux]
+    needs: [prepare, windows, linux]
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
