@@ -69,6 +69,7 @@ cargo run --release -- --state ./data serve --open
 - **B 站账号池**：网页扫码登录、手动导入 Cookie、单账号连接数上限调度、`-352` 临时风控冷却自动恢复、`-101` 失效自动迁移房间；
 - **采集房间**：支持输入房间号或 `live.bilibili.com` / `b23.tv` 链接添加、区分「中心站默认 / 本地添加 / 配置文件」来源、随时暂停或移除；
 - **节点与扩展管线设置**：配置中心站地址与令牌，或通过「中心站账号与设备绑定」用万象台账号登录并自动签发设备凭据（调用 `POST /api/v1/recorder/login`，支持首次注册邀请码，失败原因中文提示）；以及「音频字幕识别（ASR）」与「结合字幕与弹幕的 AI 自动解析」参数、一键测试连接与用量护栏；单个房间可在「采集房间」页三态覆盖（跟随全局 / 强制开启 / 关闭）并一键「立即解析」；
+- **版本与自动更新**：查看当前版本、检查 GitHub Releases 新版本、展示更新说明与下载进度；发现更新会自动下载当前平台安装包、校验 SHA-256、替换程序并优雅重启（Windows x64 与 Linux x86_64 / aarch64 原生运行支持；Docker 容器内提示拉取最新镜像）。自动更新开关默认开启，可单独关闭。
 - **实时日志**：按级别筛选与关键字检索，便于排查网络或风控状态。
 
 > 默认仅监听 `127.0.0.1:19610`。若在 Docker 或局域网监听 `0.0.0.0` 且对外暴露，强烈建议通过 `LIVELOOM_CONSOLE_PASSWORD` 或 `--console-password` 开启控制台访问密码保护。
@@ -112,6 +113,50 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 4. **预算与限流护栏**：单场转写分钟数上限（`max_asr_minutes_per_session`，默认 300）、单场对话 Token 上限（`max_chat_tokens_per_session`，默认 300000）在调用前预估拦截；429 / 5xx 按退避重试并遵守 `Retry-After`，密钥（`api_key`）仅保存在本地数据库，接口返回与日志均打码。
 
 > 中心站 `LiveLoom-Web` 已提供 `POST /api/v1/subtitles` 与 `POST /api/v1/analyses` 两个接收端点（以及公开读取 `GET /api/v1/sessions/{id}/subtitles`、`GET /api/v1/sessions/{id}/analyses`）；中心站未升级或暂不可用时，字幕批次与 AI 报告会保留在本地 outbox 等待重试，不影响弹幕上传。设备凭据归属的账号可在中心站「我的设备」查看和撤销。
+
+---
+
+## 自动更新与发布
+
+### 节点端：检查更新与自动升级
+
+「设置 → 版本与自动更新」卡片提供：
+
+- **当前版本 / 最新版本 / 最近检查时间** 与更新阶段状态（尚未检查、检查中、已是最新、发现新版本、下载中、安装重启中、更新失败）；
+- **检查更新**：调用 `POST /api/v1/update/check` 读取 GitHub Releases 最新版本；开启自动更新时，发现新版本会继续下载、校验 SHA-256、替换程序并重启；
+- **立即下载并更新**：自动更新关闭时，可手动触发 `POST /api/v1/update/apply` 安装已发现的新版本；
+- **自动检查并安装更新**：默认开启（`auto_update_enabled`，可在设置里单独开关）。开启后节点启动约 20 秒检查一次，之后每 6 小时检查一次；发现新版本自动完成下载、校验与重启。手动打开开关会立刻触发一次检查。
+
+工作方式：
+
+1. 通过 GitHub API `GET /repos/sfqy211/LiveLoom-Recorder/releases/latest` 获取最新版本并按 `X.Y.Z` 比较（`v` 前缀自动忽略）；
+2. 按当前平台与架构选择发布包：Windows x64 使用 `*-windows-x64-portable.zip`，Linux x86_64 使用 `*-linux-x86_64.tar.gz`，Linux aarch64 使用 `*-linux-aarch64.tar.gz`；
+3. 下载到 `<数据目录>/updates/`，校验文件大小与 GitHub Release 提供的 `sha256` 摘要；
+4. 启动系统更新脚本等待旧进程优雅退出 → 解压 → 原子替换可执行文件 → 以原启动参数重新拉起（Windows 去除 `--open`，避免更新后重复弹出浏览器；新进程在后台隐藏启动）；旧进程的控制台 HTTP 服务会在 10 秒内优雅关闭，更新完成后页面自动刷新到新版本；
+5. **Docker 容器内**（设置 `LIVELOOM_CONTAINER=1` 或存在 `/.dockerenv`）不会自替换二进制，只提示发现新版本并引导拉取最新镜像；其他不支持的平台/架构同样给出发布页链接供手动下载。
+
+权限与安全注意：
+
+- 替换程序需要当前账号能写入可执行文件所在目录：Windows 按用户目录安装可直接更新；若安装在只读目录或以服务账号运行，请赋予权限或以管理员/root 运行；
+- Linux 手动部署到 `/usr/local/bin` 等 root 目录时，需以 root 运行节点或手动替换二进制；Docker 部署请更新镜像；
+- 更新接口、开关与状态：`GET /api/v1/update`、`POST /api/v1/update/check`、`POST /api/v1/update/apply`、设置项 `auto_update_enabled`；可通过 `LIVELOOM_UPDATE_API_BASE` 指向 GitHub API 镜像（默认 `https://api.github.com`，遵循系统/环境代理设置）。
+
+### 发布端：GitHub Actions 自动打包
+
+`.github/workflows/release.yml` 在以下场景自动打包并发布：
+
+- 修改 `Cargo.toml` 的 `version`（例如 `0.1.0` → `0.2.0`）后推送到 `master`：检测到对应标签 `v0.2.0` 尚不存在，自动开始打包；
+- 推送 `v*` 标签：校验标签与 `Cargo.toml` 版本一致后打包；
+- 手动触发 `workflow_dispatch`。
+
+工作流会产出并附加到 GitHub Release `vX.Y.Z`（同时更新 `ghcr.io/sfqy211/liveloom-recorder` 的 `vX.Y.Z`、`X.Y.Z`、`latest` 多架构镜像）：
+
+- `LiveLoom-Recorder-<version>-windows-x64-setup.exe`（Inno Setup 安装包，免管理员权限、原生无 WebView）与 `.sha256`；
+- `LiveLoom-Recorder-<version>-windows-x64-portable.zip` 与 `.sha256`；
+- `LiveLoom-Recorder-<version>-linux-x86_64.tar.gz` 与 `.sha256`；
+- `LiveLoom-Recorder-<version>-linux-aarch64.tar.gz` 与 `.sha256`。
+
+日常发版只需修改 `Cargo.toml` 版本号并提交，推送 `master` 后等待 Actions 完成即可在老节点控制台看到新版本并自动更新。
 
 ---
 
