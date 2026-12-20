@@ -45,6 +45,8 @@ const CHUNK_SECS_RANGE: (u64, u64) = (10, 600);
 const MAX_ASR_MINUTES_RANGE: (u64, u64) = (1, 10_080);
 /// 单场对话 token 上限的合法区间。
 const MAX_CHAT_TOKENS_RANGE: (u64, u64) = (1_000, 10_000_000);
+/// AI 自动分析间隔的合法区间（秒）。
+const ANALYSIS_INTERVAL_RANGE: (u64, u64) = (30, 3_600);
 
 // ---------------------------------------------------------------------------
 // Secret
@@ -176,6 +178,9 @@ pub struct AiAnalysisConfig {
     pub include_danmaku_context: bool,
     /// 单场直播最多送多少 token 的对话，超过就截断。
     pub max_chat_tokens_per_session: u64,
+    /// 自动分析间隔（秒）：累计这段时间的新字幕与弹幕后再调用一次模型，
+    /// 避免每产出一点字幕就请求一次。
+    pub analysis_interval_secs: u64,
 }
 
 impl Default for AiAnalysisConfig {
@@ -187,6 +192,7 @@ impl Default for AiAnalysisConfig {
             model: String::new(),
             include_danmaku_context: true,
             max_chat_tokens_per_session: 300_000,
+            analysis_interval_secs: 300,
         }
     }
 }
@@ -248,6 +254,12 @@ impl AiAnalysisConfig {
             return Err(format!(
                 "max_chat_tokens_per_session 必须在 {}–{} 之间",
                 MAX_CHAT_TOKENS_RANGE.0, MAX_CHAT_TOKENS_RANGE.1
+            ));
+        }
+        if !in_range(self.analysis_interval_secs, ANALYSIS_INTERVAL_RANGE) {
+            return Err(format!(
+                "analysis_interval_secs 必须在 {}–{} 秒之间",
+                ANALYSIS_INTERVAL_RANGE.0, ANALYSIS_INTERVAL_RANGE.1
             ));
         }
         if self.enabled {
@@ -325,6 +337,10 @@ fn default_max_chat_tokens() -> u64 {
     AiAnalysisConfig::default().max_chat_tokens_per_session
 }
 
+fn default_analysis_interval_secs() -> u64 {
+    AiAnalysisConfig::default().analysis_interval_secs
+}
+
 /// [`AudioSubtitleConfig`] 的落盘形态：密钥只在这里以明文出现，且只进数据库。
 /// 新增字段一律带默认值，老库照常读回。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -366,6 +382,8 @@ pub struct StoredAiAnalysis {
     pub include_danmaku_context: bool,
     #[serde(default = "default_max_chat_tokens")]
     pub max_chat_tokens_per_session: u64,
+    #[serde(default = "default_analysis_interval_secs")]
+    pub analysis_interval_secs: u64,
 }
 
 /// [`PipelineConfig`] 的落盘形态。
@@ -440,6 +458,7 @@ impl From<AiAnalysisConfig> for StoredAiAnalysis {
             model: config.model,
             include_danmaku_context: config.include_danmaku_context,
             max_chat_tokens_per_session: config.max_chat_tokens_per_session,
+            analysis_interval_secs: config.analysis_interval_secs,
         }
     }
 }
@@ -453,6 +472,7 @@ impl From<StoredAiAnalysis> for AiAnalysisConfig {
             model: stored.model,
             include_danmaku_context: stored.include_danmaku_context,
             max_chat_tokens_per_session: stored.max_chat_tokens_per_session,
+            analysis_interval_secs: stored.analysis_interval_secs,
         }
     }
 }
@@ -1105,6 +1125,7 @@ mod tests {
         assert!(!analysis.enabled);
         assert!(analysis.include_danmaku_context);
         assert_eq!(analysis.max_chat_tokens_per_session, 300_000);
+        assert_eq!(analysis.analysis_interval_secs, 300);
         assert!(pipeline.validate().is_ok());
     }
 
@@ -1167,6 +1188,18 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("max_chat_tokens_per_session"));
+
+        let mut pipeline = PipelineConfig::default();
+        pipeline.ai_analysis.analysis_interval_secs = 5;
+        assert!(pipeline
+            .validate()
+            .unwrap_err()
+            .contains("analysis_interval_secs"));
+        pipeline.ai_analysis.analysis_interval_secs = 3_601;
+        assert!(pipeline
+            .validate()
+            .unwrap_err()
+            .contains("analysis_interval_secs"));
 
         // 未启用时不强制要求基地址；启用后必须是 http(s)。
         let mut pipeline = PipelineConfig::default();

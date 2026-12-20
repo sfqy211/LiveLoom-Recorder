@@ -738,6 +738,7 @@ mod tests {
             model: "gpt-4o-mini".into(),
             include_danmaku_context,
             max_chat_tokens_per_session: 300_000,
+            analysis_interval_secs: 300,
         }
     }
 

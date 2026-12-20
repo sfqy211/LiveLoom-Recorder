@@ -1522,3 +1522,48 @@ async fn hub_device_login_binds_account_and_clears_on_manual_credential_change()
 
     console.close().await;
 }
+
+/// AI 自动分析间隔可配置、默认 300 秒，并在保存时校验范围。
+#[tokio::test]
+async fn ai_analysis_interval_is_configurable_and_validated() {
+    let console = Console::start(None, None).await;
+    let client = console.anonymous();
+
+    let defaults = client.get("/api/v1/settings").await.ok();
+    assert_eq!(
+        defaults["pipeline"]["ai_analysis"]["analysis_interval_secs"],
+        300
+    );
+
+    let saved = client
+        .put_json(
+            "/api/v1/settings",
+            json!({ "pipeline": { "ai_analysis": { "analysis_interval_secs": 600 } } }),
+        )
+        .await
+        .ok();
+    assert_eq!(
+        saved["pipeline"]["ai_analysis"]["analysis_interval_secs"],
+        600
+    );
+
+    let bad = client
+        .put_json(
+            "/api/v1/settings",
+            json!({ "pipeline": { "ai_analysis": { "analysis_interval_secs": 5 } } }),
+        )
+        .await;
+    let message = bad.error(StatusCode::BAD_REQUEST);
+    assert!(
+        message.contains("analysis_interval_secs"),
+        "invalid interval must explain the field: {message}"
+    );
+    // 失败后保持原值。
+    let unchanged = client.get("/api/v1/settings").await.ok();
+    assert_eq!(
+        unchanged["pipeline"]["ai_analysis"]["analysis_interval_secs"],
+        600
+    );
+
+    console.close().await;
+}

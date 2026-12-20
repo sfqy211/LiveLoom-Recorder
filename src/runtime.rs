@@ -231,6 +231,7 @@ fn probe_client_options() -> ClientOptions {
 }
 
 /// 直播间正在直播时探测到的场次信息。
+#[derive(Clone)]
 struct LiveRoomInfo {
     room_id: u64,
     streamer_uid: String,
@@ -282,19 +283,33 @@ async fn fetch_live_room(session: &Session, room_id: u64) -> anyhow::Result<Opti
     }))
 }
 
-/// 给 AI 分析划定时间窗口：有字幕时取最近一段字幕的覆盖范围，没有字幕就取最近 5 分钟的弹幕。
+/// 给手动「立即解析」划定时间窗口：取最近字幕起点（没有字幕取最近 5 分钟）
+/// 一直到现在，覆盖最近产生的尾部弹幕。
 fn analysis_window(subtitles: &[SubtitleSegment], now_ms: i64, live_start_ms: i64) -> (i64, i64) {
-    let (start, end) = if let (Some(first), Some(last)) = (subtitles.first(), subtitles.last()) {
-        (
-            first.start_ms.min(last.start_ms),
-            last.end_ms.max(first.end_ms),
-        )
-    } else {
-        (now_ms.saturating_sub(5 * 60_000), now_ms)
-    };
-    let start = start.max(live_start_ms);
-    let end = end.max(start.saturating_add(1));
+    let now_ms = now_ms.max(live_start_ms);
+    let start = subtitles
+        .iter()
+        .map(|segment| segment.start_ms)
+        .min()
+        .unwrap_or_else(|| now_ms.saturating_sub(5 * 60_000))
+        .max(live_start_ms)
+        .min(now_ms);
+    let end = now_ms.max(start.saturating_add(1));
     (start, end)
+}
+
+/// AI 自动分析是否到点：距上次分析（或开播）满 `interval_ms` 才进入下一轮。
+///
+/// 字幕仍然按每个音频分片（默认 60 秒）实时转写并上传；AI 解析按这个间隔把
+/// 窗口内的字幕与弹幕聚在一起只调用一次模型。
+fn ai_analysis_due(
+    status: &RoomPipelineStatus,
+    live_start_ms: i64,
+    now_ms: i64,
+    interval_ms: i64,
+) -> bool {
+    let since = status.last_analysis_at_ms.unwrap_or(live_start_ms);
+    now_ms >= since.saturating_add(interval_ms.max(1_000))
 }
 
 /// 某个房间的 Stage 2 后台循环：开播时抓音频 → 转写 → 入队 → 联合弹幕做 AI 分析。
@@ -319,6 +334,8 @@ async fn pipeline_room_loop(
             .flatten()
             .unwrap_or_else(|| RoomPipelineStatus::new(&room_key))
     };
+    // 上一轮确认在播的场次信息：下播跳变时用它给尾段内容做一次收尾分析。
+    let mut last_live: Option<LiveRoomInfo> = None;
     loop {
         let Some(rt) = weak.upgrade() else {
             return;
@@ -351,8 +368,23 @@ async fn pipeline_room_loop(
             {
                 Ok(Ok(Some(live))) => live,
                 Ok(Ok(None)) => {
-                    status.stage = PipelineStageState::Idle;
-                    status.last_error = None;
+                    // 下播：把上一段还没分析的字幕与弹幕做一次收尾分析，避免尾段被丢掉。
+                    let pending_live = if ai_on { last_live.take() } else { None };
+                    if let Some(last) = pending_live {
+                        match run_ai_analysis(&rt, &last, &mut status).await {
+                            Ok(()) | Err(AiRunError::NoContent) => {
+                                status.stage = PipelineStageState::Idle;
+                                status.last_error = None;
+                            }
+                            Err(AiRunError::Skip(message)) => {
+                                status.stage = PipelineStageState::Error;
+                                status.last_error = Some(message);
+                            }
+                        }
+                    } else {
+                        status.stage = PipelineStageState::Idle;
+                        status.last_error = None;
+                    }
                     let _ = rt
                         .store
                         .with(|store| store.save_pipeline_status(&room_key, &status));
@@ -387,11 +419,11 @@ async fn pipeline_room_loop(
             locked(&rt.room_subtitles).remove(&room_id);
         }
         locked(&rt.room_anchor).insert(room_id, live.live_start_ms);
+        last_live = Some(live.clone());
 
-        let mut new_subtitles = false;
         if asr_on {
             match run_asr_chunk(&rt, &session, &live, &mut status, &state_dir).await {
-                Ok(produced) => new_subtitles = produced,
+                Ok(()) => {}
                 Err(AsrRunError::Skip(message)) => {
                     status.stage = PipelineStageState::Error;
                     status.last_error = Some(message);
@@ -415,16 +447,21 @@ async fn pipeline_room_loop(
             }
         }
 
-        if ai_on && (!asr_on || new_subtitles) {
-            match run_ai_analysis(&rt, &live, &mut status).await {
-                Ok(()) => {}
-                Err(AiRunError::NoContent) => {
-                    status.stage = PipelineStageState::Idle;
-                    status.last_error = None;
-                }
-                Err(AiRunError::Skip(message)) => {
-                    status.stage = PipelineStageState::Error;
-                    status.last_error = Some(message);
+        // AI 解析按配置间隔聚合一次：每个音频分片产出的字幕只入字幕队列，
+        // 不再逐片调用对话模型。
+        if ai_on {
+            let interval_ms =
+                (settings.pipeline.ai_analysis.analysis_interval_secs as i64).saturating_mul(1_000);
+            if ai_analysis_due(&status, live.live_start_ms, now_ms(), interval_ms) {
+                match run_ai_analysis(&rt, &live, &mut status).await {
+                    Ok(()) | Err(AiRunError::NoContent) => {
+                        status.stage = PipelineStageState::Idle;
+                        status.last_error = None;
+                    }
+                    Err(AiRunError::Skip(message)) => {
+                        status.stage = PipelineStageState::Error;
+                        status.last_error = Some(message);
+                    }
                 }
             }
         }
@@ -450,14 +487,14 @@ enum AsrRunError {
 
 /// 抓取一段直播音频 → 静音判断 → ASR 转写 → 字幕批次入队。
 ///
-/// 返回 `true` 表示本轮产出了新字幕（调用方据此决定是否触发 AI 分析）。
+/// 字幕按音频分片实时入队；AI 解析由 [`pipeline_room_loop`] 按配置间隔另行触发。
 async fn run_asr_chunk(
     rt: &RecorderRuntime,
     session: &Session,
     live: &LiveRoomInfo,
     status: &mut RoomPipelineStatus,
     state_dir: &Path,
-) -> Result<bool, AsrRunError> {
+) -> Result<(), AsrRunError> {
     let settings = rt.settings();
     let cfg = settings.pipeline.audio_subtitle.clone();
     if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
@@ -530,7 +567,7 @@ async fn run_asr_chunk(
     if captured.silent {
         status.chunks_skipped_silence = status.chunks_skipped_silence.saturating_add(1);
         status.stage = PipelineStageState::Idle;
-        return Ok(false);
+        return Ok(());
     }
     let chunk_end_ms = chunk_start_ms.saturating_add(captured.duration_ms);
     let audio_bytes = match temp.read() {
@@ -567,7 +604,7 @@ async fn run_asr_chunk(
     if transcription.segments.is_empty() {
         status.stage = PipelineStageState::Idle;
         status.last_error = None;
-        return Ok(false);
+        return Ok(());
     }
 
     let batch = SubtitleBatch {
@@ -595,10 +632,14 @@ async fn run_asr_chunk(
         let mut cache = locked(&rt.room_subtitles);
         let list = cache.entry(live.room_id).or_default();
         list.extend(transcription.segments.iter().cloned());
-        let cutoff = chunk_end_ms.saturating_sub(PIPELINE_SUBTITLE_WINDOW_MS);
+        // 字幕缓存至少要覆盖一个 AI 分析间隔，否则间隔调大后窗口开头的字幕会被提前清掉。
+        let interval_ms = (rt.settings().pipeline.ai_analysis.analysis_interval_secs as i64)
+            .saturating_mul(1_000);
+        let keep_ms = PIPELINE_SUBTITLE_WINDOW_MS.max(interval_ms.saturating_add(5 * 60_000));
+        let cutoff = chunk_end_ms.saturating_sub(keep_ms);
         list.retain(|segment| segment.end_ms >= cutoff);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// 自动 AI 分析失败的原因。
@@ -623,7 +664,12 @@ async fn run_ai_analysis(
         ));
     }
     let now = now_ms();
-    let since_ms = status.last_analysis_at_ms.unwrap_or(live.live_start_ms);
+    let since_ms = status
+        .last_analysis_at_ms
+        .unwrap_or(live.live_start_ms)
+        .max(live.live_start_ms);
+    let window_start_ms = since_ms;
+    let window_end_ms = now.max(window_start_ms.saturating_add(1));
     let subtitles: Vec<SubtitleSegment> = {
         let cache = locked(&rt.room_subtitles);
         cache
@@ -636,19 +682,21 @@ async fn run_ai_analysis(
             })
             .unwrap_or_default()
     };
-    let (window_start_ms, window_end_ms) = analysis_window(&subtitles, now, live.live_start_ms);
     let danmaku: Vec<DanmakuContextItem> = {
         let buffer = rt.danmaku_buffer(live.room_id);
         let guard = buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 右端开区间：多取 1ms 把恰好落在 now 的弹幕也覆盖进来。
         guard
-            .window(window_start_ms, window_end_ms, usize::MAX)
+            .window(window_start_ms, window_end_ms.saturating_add(1), usize::MAX)
             .into_iter()
             .filter(|item| item.timestamp_ms > since_ms)
             .collect()
     };
     if subtitles.is_empty() && danmaku.is_empty() {
+        // 空窗也把水位推进到本轮截止，避免每个循环都重复扫描同一段静默期。
+        status.last_analysis_at_ms = Some(now);
         return Err(AiRunError::NoContent);
     }
     let input = AnalysisInput {
@@ -679,7 +727,9 @@ async fn run_ai_analysis(
             }
             status.reports_produced = status.reports_produced.saturating_add(1);
             status.chat_tokens_used = status.chat_tokens_used.saturating_add(outcome.tokens_used);
-            status.last_analysis_at_ms = Some(now_ms());
+            // 水位记本轮窗口截止（分析开始时刻），而不是模型返回时刻：分析期间
+            // 新到的字幕与弹幕属于下一窗，不能漏掉。
+            status.last_analysis_at_ms = Some(now);
             status.stage = PipelineStageState::Idle;
             status.last_error = None;
             Ok(())
@@ -759,6 +809,7 @@ pub struct AiAnalysisView {
     pub model: String,
     pub include_danmaku_context: bool,
     pub max_chat_tokens_per_session: u64,
+    pub analysis_interval_secs: u64,
 }
 
 impl From<&RuntimeSettings> for SettingsView {
@@ -793,6 +844,7 @@ impl From<&RuntimeSettings> for SettingsView {
                     model: analysis.model.clone(),
                     include_danmaku_context: analysis.include_danmaku_context,
                     max_chat_tokens_per_session: analysis.max_chat_tokens_per_session,
+                    analysis_interval_secs: analysis.analysis_interval_secs,
                 },
             },
             device: settings.bound_device.clone(),
@@ -874,6 +926,8 @@ pub struct AiAnalysisPatch {
     pub include_danmaku_context: Option<bool>,
     #[serde(default)]
     pub max_chat_tokens_per_session: Option<u64>,
+    #[serde(default)]
+    pub analysis_interval_secs: Option<u64>,
 }
 
 /// 一个账号在控制台里的样子。
@@ -2762,6 +2816,9 @@ impl RecorderRuntime {
                 if let Some(value) = analysis.max_chat_tokens_per_session {
                     config.max_chat_tokens_per_session = value;
                 }
+                if let Some(value) = analysis.analysis_interval_secs {
+                    config.analysis_interval_secs = value;
+                }
             }
         }
         // 手动改了地址或凭据：之前账号绑定设备的信息不再对应，清掉避免展示过期归属。
@@ -3204,7 +3261,8 @@ impl RecorderRuntime {
                 status.reports_produced = status.reports_produced.saturating_add(1);
                 status.chat_tokens_used =
                     status.chat_tokens_used.saturating_add(outcome.tokens_used);
-                status.last_analysis_at_ms = Some(now_ms());
+                // 水位记本次分析开始时刻：分析期间新到的内容留给下一轮。
+                status.last_analysis_at_ms = Some(now);
                 status.stage = PipelineStageState::Idle;
                 status.last_error = None;
                 let _ = self
@@ -4588,5 +4646,92 @@ mod tests {
             assert_eq!(account.status, AccountStatus::Unverified);
             assert_eq!(account.source, account_source::DISCOVERED);
         }
+    }
+
+    /// AI 分析按配置间隔聚合触发：不会因为每 60 秒产出一批字幕就分析一次。
+    #[test]
+    fn ai_analysis_runs_on_the_configured_interval_not_on_every_chunk() {
+        let mut status = RoomPipelineStatus::new("42");
+        let live_start_ms = 1_800_000_000_000i64;
+        let interval_ms = 300_000i64;
+        // 刚开播（还没有任何分析）：未满 5 分钟不触发，即使已持续产出字幕。
+        status.last_analysis_at_ms = None;
+        assert!(!ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 59_000,
+            interval_ms
+        ));
+        assert!(!ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 299_999,
+            interval_ms
+        ));
+        assert!(ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 300_000,
+            interval_ms
+        ));
+        // 上一轮完成后水位落在窗口截止：下一轮同样要等满间隔。
+        // 4 小时直播最多约 48 次调用，而不是按分片 240 次 / 按字幕条数千次。
+        status.last_analysis_at_ms = Some(live_start_ms + 300_000);
+        assert!(!ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 360_000,
+            interval_ms
+        ));
+        assert!(!ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 599_999,
+            interval_ms
+        ));
+        assert!(ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 600_000,
+            interval_ms
+        ));
+        // 调大间隔后按新间隔重新计算。
+        assert!(!ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 600_000,
+            600_000
+        ));
+        assert!(ai_analysis_due(
+            &status,
+            live_start_ms,
+            live_start_ms + 900_000,
+            600_000
+        ));
+    }
+
+    /// 手动解析窗口覆盖到最后一条字幕之后的弹幕，一直到现在。
+    #[test]
+    fn analysis_window_covers_trailing_danmaku_up_to_now() {
+        let live_start = 1_800_000_000_000i64;
+        let now = live_start + 120_000;
+        let subtitles = vec![
+            SubtitleSegment::new(live_start + 10_000, live_start + 12_000, "第一句"),
+            SubtitleSegment::new(live_start + 50_000, live_start + 52_000, "最后一句"),
+        ];
+        assert_eq!(
+            analysis_window(&subtitles, now, live_start),
+            (live_start + 10_000, now)
+        );
+        // 没有字幕：回退到最近 5 分钟。
+        assert_eq!(analysis_window(&[], now, live_start), (live_start, now));
+        let later = live_start + 600_000;
+        assert_eq!(
+            analysis_window(&[], later, live_start),
+            (later - 300_000, later)
+        );
+        // 窗口不早于开播锚点。
+        let early = live_start + 100_000;
+        assert_eq!(analysis_window(&[], early, live_start), (live_start, early));
     }
 }
