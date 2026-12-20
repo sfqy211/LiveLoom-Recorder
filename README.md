@@ -17,7 +17,7 @@ LiveLoom（万象）的分布式 B 站直播文本采集节点，内置轻量 We
 1. 从 [Releases](https://github.com/sfqy211/LiveLoom-Recorder/releases) 下载 `LiveLoom-Recorder-*-windows-x64-setup.exe` 双击安装（免管理员权限，不依赖 WebView2）。
 2. 启动后会常驻系统托盘，并在默认浏览器打开本地控制台 `http://127.0.0.1:19610`。
 3. 在网页控制台按 3 步完成配置：
-   - **节点设置**：填入中心站地址与节点令牌（`LIVELOOM_NODE_TOKEN`），点击「测试连接」；
+   - **节点设置与账号绑定**：填入中心站地址，在「中心站账号与设备绑定」用万象台账号登录（首次注册贡献者账号需管理员提供的邀请码），自动签发并保存设备凭据；也可以手动填写节点令牌（`LIVELOOM_NODE_TOKEN`），然后点「测试连接」；
    - **B 站账号池**：点击「扫码添加 B 站账号」用哔哩哔哩 App 扫码登录（录制需要登录态，避免 B 站匿名降级导致跨节点去重失效）；
    - **采集房间**：等待中心站同步默认 UP 主，或直接输入房间号 / 直播间链接添加关注的主播。
 
@@ -68,7 +68,7 @@ cargo run --release -- --state ./data serve --open
 - **运行概览**：节点在线状态、中心站连通性测试、默认房间同步、上传队列监控与一键 `flush`；
 - **B 站账号池**：网页扫码登录、手动导入 Cookie、单账号连接数上限调度、`-352` 临时风控冷却自动恢复、`-101` 失效自动迁移房间；
 - **采集房间**：支持输入房间号或 `live.bilibili.com` / `b23.tv` 链接添加、区分「中心站默认 / 本地添加 / 配置文件」来源、随时暂停或移除；
-- **节点与扩展管线设置**：配置中心站地址与令牌，以及「音频字幕识别（ASR）」与「结合字幕与弹幕的 AI 自动解析」参数、一键测试连接与用量护栏；单个房间可在「采集房间」页三态覆盖（跟随全局 / 强制开启 / 关闭）并一键「立即解析」；
+- **节点与扩展管线设置**：配置中心站地址与令牌，或通过「中心站账号与设备绑定」用万象台账号登录并自动签发设备凭据（调用 `POST /api/v1/recorder/login`，支持首次注册邀请码，失败原因中文提示）；以及「音频字幕识别（ASR）」与「结合字幕与弹幕的 AI 自动解析」参数、一键测试连接与用量护栏；单个房间可在「采集房间」页三态覆盖（跟随全局 / 强制开启 / 关闭）并一键「立即解析」；
 - **实时日志**：按级别筛选与关键字检索，便于排查网络或风控状态。
 
 > 默认仅监听 `127.0.0.1:19610`。若在 Docker 或局域网监听 `0.0.0.0` 且对外暴露，强烈建议通过 `LIVELOOM_CONSOLE_PASSWORD` 或 `--console-password` 开启控制台访问密码保护。
@@ -111,7 +111,7 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 3. **联合字幕与弹幕的 AI 解析**：每批新字幕产出后（或仅开启 AI 时每 60 秒），把新字幕与该时段弹幕（含 SC / 礼物 / 舰长等高价值事件）一起送给 OpenAI 兼容 `/chat/completions`，解析出总结、高光时刻（`highlights`）、话题与关键词，作为 `AiAnalysisReport` 入 outbox（`kind=ai_analysis`），上传到中心站 `POST /api/v1/analyses`；也可以在房间卡片上点「立即解析」手动触发。
 4. **预算与限流护栏**：单场转写分钟数上限（`max_asr_minutes_per_session`，默认 300）、单场对话 Token 上限（`max_chat_tokens_per_session`，默认 300000）在调用前预估拦截；429 / 5xx 按退避重试并遵守 `Retry-After`，密钥（`api_key`）仅保存在本地数据库，接口返回与日志均打码。
 
-> 中心站 `LiveLoom-Web` 需要提供 `POST /api/v1/subtitles` 与 `POST /api/v1/analyses` 两个接收端点；未提供时字幕批次与 AI 报告会保留在本地 outbox 等待重试，不影响弹幕上传。
+> 中心站 `LiveLoom-Web` 已提供 `POST /api/v1/subtitles` 与 `POST /api/v1/analyses` 两个接收端点（以及公开读取 `GET /api/v1/sessions/{id}/subtitles`、`GET /api/v1/sessions/{id}/analyses`）；中心站未升级或暂不可用时，字幕批次与 AI 报告会保留在本地 outbox 等待重试，不影响弹幕上传。设备凭据归属的账号可在中心站「我的设备」查看和撤销。
 
 ---
 
@@ -119,7 +119,7 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 
 - **阶段一（已完成）**：纯文本/事件采集 + 内置浏览器控制台 + Windows 原生安装包（无 WebView）+ 1Panel Docker 一键部署 + 中心站默认房间同步。
 - **阶段二（已完成）**：可选开启「只拉音频流（FFmpeg `-vn`）→ 静音跳过 + ASR 字幕识别 → 结合字幕与弹幕的 AI 自动解析」，复用同一本地持久队列与独立更新通道上传至中心站。
-- **后续**：中心站 `LiveLoom-Web` 接收并展示字幕与 AI 解析报告。
+- **后续**：中心站前端展示字幕时间线与 AI 分析报告（后端接口与数据已入库）。
 
 ---
 
