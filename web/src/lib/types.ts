@@ -123,6 +123,8 @@ export interface AiAnalysisSettings {
   max_chat_tokens_per_session: number;
   /** 自动分析间隔（秒）：累计这段时间的字幕与弹幕后聚合调用一次模型。 */
   analysis_interval_secs: number;
+  /** 按新增弹幕条数触发的阈值：达到即分析一次（0 表示关闭，只按时间间隔）。 */
+  analysis_min_danmaku: number;
 }
 
 /** 通过中心站账号登录并绑定的设备信息。凭据本身只保留在后端，不回传浏览器。 */

@@ -31,6 +31,7 @@ const LIMITS = {
   max_asr_minutes: [1, 10_080],
   max_chat_tokens: [1_000, 10_000_000],
   analysis_interval: [30, 3_600],
+  analysis_min_danmaku: [0, 1_000],
 } as const;
 
 const PROVIDERS: ReadonlyArray<{ value: string; label: string; hint: string }> = [
@@ -74,6 +75,7 @@ const FIELD_ID = {
   ai_model: 'set-ai-model',
   ai_max_tokens: 'set-ai-max-tokens',
   ai_interval: 'set-ai-interval',
+  ai_min_danmaku: 'set-ai-min-danmaku',
 } as const;
 
 type FieldKey = keyof typeof FIELD_ID;
@@ -106,6 +108,7 @@ interface AiForm {
   include_danmaku_context: boolean;
   max_chat_tokens_per_session: string;
   analysis_interval_secs: string;
+  analysis_min_danmaku: string;
 }
 
 interface FormState {
@@ -141,6 +144,7 @@ const DEFAULT_AI: AiAnalysisSettings = {
   include_danmaku_context: true,
   max_chat_tokens_per_session: 300_000,
   analysis_interval_secs: 300,
+  analysis_min_danmaku: 100,
 };
 
 function toForm(settings: SettingsResponse): FormState {
@@ -176,6 +180,7 @@ function toForm(settings: SettingsResponse): FormState {
       include_danmaku_context: ai.include_danmaku_context,
       max_chat_tokens_per_session: String(ai.max_chat_tokens_per_session),
       analysis_interval_secs: String(ai.analysis_interval_secs ?? DEFAULT_AI.analysis_interval_secs),
+      analysis_min_danmaku: String(ai.analysis_min_danmaku ?? DEFAULT_AI.analysis_min_danmaku),
     },
   };
 }
@@ -215,6 +220,7 @@ function snapshot(form: FormState): string {
       include_danmaku_context: form.ai.include_danmaku_context,
       max_chat_tokens_per_session: form.ai.max_chat_tokens_per_session.trim(),
       analysis_interval_secs: form.ai.analysis_interval_secs.trim(),
+      analysis_min_danmaku: form.ai.analysis_min_danmaku.trim(),
     },
   });
 }
@@ -280,6 +286,8 @@ function validate(form: FormState): Validated {
   if (maxChatTokens === null) errors.ai_max_tokens = rangeError(LIMITS.max_chat_tokens, ' ');
   const analysisInterval = integer(ai.analysis_interval_secs, LIMITS.analysis_interval);
   if (analysisInterval === null) errors.ai_interval = rangeError(LIMITS.analysis_interval, ' 秒');
+  const minDanmaku = integer(ai.analysis_min_danmaku, LIMITS.analysis_min_danmaku);
+  if (minDanmaku === null) errors.ai_min_danmaku = rangeError(LIMITS.analysis_min_danmaku, ' 条');
 
   const request: SettingsUpdateRequest | null =
     accountCapacity !== null &&
@@ -287,7 +295,8 @@ function validate(form: FormState): Validated {
     chunkSecs !== null &&
     maxAsrMinutes !== null &&
     maxChatTokens !== null &&
-    analysisInterval !== null
+    analysisInterval !== null &&
+    minDanmaku !== null
       ? {
           server_url: serverUrl || null,
           socket_path: socketPath || null,
@@ -317,6 +326,7 @@ function validate(form: FormState): Validated {
               include_danmaku_context: ai.include_danmaku_context,
               max_chat_tokens_per_session: maxChatTokens,
               analysis_interval_secs: analysisInterval,
+              analysis_min_danmaku: minDanmaku,
               ...(ai.api_key.trim() ? { api_key: ai.api_key.trim() } : {}),
               ...(ai.clear_api_key && !ai.api_key.trim() ? { clear_api_key: true } : {}),
             },
@@ -1186,7 +1196,19 @@ export default function Settings({ refreshToken, health }: PageProps) {
                     clearError('ai_interval');
                   }}
                   error={errors.ai_interval}
-                  hint={`每累计这段时间内的新字幕与弹幕，才聚合调用一次模型（${LIMITS.analysis_interval[0]}–${LIMITS.analysis_interval[1]} 秒，默认 300 秒/5 分钟）。下播时会把尾段补做一次分析。`}
+                  hint={`距上次分析满这么多秒就做一次聚合分析（${LIMITS.analysis_interval[0]}–${LIMITS.analysis_interval[1]} 秒，默认 300 秒/5 分钟）。与下方弹幕条数阈值任一满足即触发；下播时会把尾段补做一次分析。`}
+                />
+                <TextField
+                  id={FIELD_ID.ai_min_danmaku}
+                  label="弹幕条数触发阈值"
+                  inputMode="numeric"
+                  value={form.ai.analysis_min_danmaku}
+                  onChange={(value) => {
+                    updateAi('analysis_min_danmaku', value);
+                    clearError('ai_min_danmaku');
+                  }}
+                  error={errors.ai_min_danmaku}
+                  hint={`自上次分析后累计新增弹幕达到这么多条就立即总结一次（${LIMITS.analysis_min_danmaku[0]}–${LIMITS.analysis_min_danmaku[1]} 条，默认 100；0 表示关闭，只按时间间隔）。与上方时间间隔任一满足即触发。`}
                 />
               </PipelineBlock>
             </div>
