@@ -121,6 +121,8 @@ export interface AiAnalysisSettings {
   model: string;
   include_danmaku_context: boolean;
   max_chat_tokens_per_session: number;
+  /** 自动分析间隔（秒）：累计这段时间的字幕与弹幕后聚合调用一次模型。 */
+  analysis_interval_secs: number;
 }
 
 /** 通过中心站账号登录并绑定的设备信息。凭据本身只保留在后端，不回传浏览器。 */

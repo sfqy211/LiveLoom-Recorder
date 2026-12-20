@@ -30,6 +30,7 @@ const LIMITS = {
   chunk_secs: [10, 600],
   max_asr_minutes: [1, 10_080],
   max_chat_tokens: [1_000, 10_000_000],
+  analysis_interval: [30, 3_600],
 } as const;
 
 const PROVIDERS: ReadonlyArray<{ value: string; label: string; hint: string }> = [
@@ -72,6 +73,7 @@ const FIELD_ID = {
   ai_api_key: 'set-ai-api-key',
   ai_model: 'set-ai-model',
   ai_max_tokens: 'set-ai-max-tokens',
+  ai_interval: 'set-ai-interval',
 } as const;
 
 type FieldKey = keyof typeof FIELD_ID;
@@ -103,6 +105,7 @@ interface AiForm {
   model: string;
   include_danmaku_context: boolean;
   max_chat_tokens_per_session: string;
+  analysis_interval_secs: string;
 }
 
 interface FormState {
@@ -137,6 +140,7 @@ const DEFAULT_AI: AiAnalysisSettings = {
   model: '',
   include_danmaku_context: true,
   max_chat_tokens_per_session: 300_000,
+  analysis_interval_secs: 300,
 };
 
 function toForm(settings: SettingsResponse): FormState {
@@ -171,6 +175,7 @@ function toForm(settings: SettingsResponse): FormState {
       model: ai.model,
       include_danmaku_context: ai.include_danmaku_context,
       max_chat_tokens_per_session: String(ai.max_chat_tokens_per_session),
+      analysis_interval_secs: String(ai.analysis_interval_secs ?? DEFAULT_AI.analysis_interval_secs),
     },
   };
 }
@@ -209,6 +214,7 @@ function snapshot(form: FormState): string {
       model: form.ai.model.trim(),
       include_danmaku_context: form.ai.include_danmaku_context,
       max_chat_tokens_per_session: form.ai.max_chat_tokens_per_session.trim(),
+      analysis_interval_secs: form.ai.analysis_interval_secs.trim(),
     },
   });
 }
@@ -272,9 +278,16 @@ function validate(form: FormState): Validated {
   if (ai.enabled && !aiModel) errors.ai_model = '启用 AI 解析需要填写模型名';
   const maxChatTokens = integer(ai.max_chat_tokens_per_session, LIMITS.max_chat_tokens);
   if (maxChatTokens === null) errors.ai_max_tokens = rangeError(LIMITS.max_chat_tokens, ' ');
+  const analysisInterval = integer(ai.analysis_interval_secs, LIMITS.analysis_interval);
+  if (analysisInterval === null) errors.ai_interval = rangeError(LIMITS.analysis_interval, ' 秒');
 
   const request: SettingsUpdateRequest | null =
-    accountCapacity !== null && syncInterval !== null && chunkSecs !== null && maxAsrMinutes !== null && maxChatTokens !== null
+    accountCapacity !== null &&
+    syncInterval !== null &&
+    chunkSecs !== null &&
+    maxAsrMinutes !== null &&
+    maxChatTokens !== null &&
+    analysisInterval !== null
       ? {
           server_url: serverUrl || null,
           socket_path: socketPath || null,
@@ -303,6 +316,7 @@ function validate(form: FormState): Validated {
               model: aiModel,
               include_danmaku_context: ai.include_danmaku_context,
               max_chat_tokens_per_session: maxChatTokens,
+              analysis_interval_secs: analysisInterval,
               ...(ai.api_key.trim() ? { api_key: ai.api_key.trim() } : {}),
               ...(ai.clear_api_key && !ai.api_key.trim() ? { clear_api_key: true } : {}),
             },
@@ -1161,6 +1175,18 @@ export default function Settings({ refreshToken, health }: PageProps) {
                   }}
                   error={errors.ai_max_tokens}
                   hint={`单场直播最多送给模型的对话量，超出部分截断（${formatNumber(LIMITS.max_chat_tokens[0])}–${formatNumber(LIMITS.max_chat_tokens[1])}）。`}
+                />
+                <TextField
+                  id={FIELD_ID.ai_interval}
+                  label="AI 分析间隔（秒）"
+                  inputMode="numeric"
+                  value={form.ai.analysis_interval_secs}
+                  onChange={(value) => {
+                    updateAi('analysis_interval_secs', value);
+                    clearError('ai_interval');
+                  }}
+                  error={errors.ai_interval}
+                  hint={`每累计这段时间内的新字幕与弹幕，才聚合调用一次模型（${LIMITS.analysis_interval[0]}–${LIMITS.analysis_interval[1]} 秒，默认 300 秒/5 分钟）。下播时会把尾段补做一次分析。`}
                 />
               </PipelineBlock>
             </div>
