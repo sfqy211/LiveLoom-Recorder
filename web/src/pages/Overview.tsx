@@ -249,6 +249,8 @@ function HubCard({
 
   const badge = !configured ? (
     <Badge tone="muted">未配置</Badge>
+  ) : hub.last_error ? (
+    <Badge tone="warn" dot>连接异常</Badge>
   ) : hub.connected ? (
     <Badge tone="ok" dot pulse>
       已连接
@@ -280,6 +282,18 @@ function HubCard({
               label: '节点令牌',
               value: hub.token_configured ? <code className="code">{hub.token_masked ?? '已配置'}</code> : '未配置',
             },
+            ...(hub.device ? [
+              { label: '录制设备', value: hub.device.name, title: hub.device.id },
+              { label: '所属账号', value: hub.device.account?.username ?? '独立节点' },
+              {
+                label: '中心站已收',
+                value: (
+                  <span style={{ whiteSpace: 'normal' }}>
+                    弹幕 {formatNumber(hub.device.batches)} 批 · 字幕 {formatNumber(hub.device.subtitle_batches)} 批 · AI 报告 {formatNumber(hub.device.analysis_reports)} 份
+                  </span>
+                ),
+              },
+            ] : []),
             { label: '最近检测', value: formatRelative(hub.last_check_ms, now) },
             {
               label: '默认房间',

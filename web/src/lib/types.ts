@@ -12,13 +12,24 @@ export interface AuthStatusResponse {
   authenticated: boolean;
 }
 
+export interface HubDevice {
+  id: string;
+  name: string;
+  created_at_ms: number;
+  account: { username: string; role: string } | null;
+  batches: number;
+  subtitle_batches: number;
+  analysis_reports: number;
+}
+
 export interface HubStatus {
+  device?: HubDevice | null;
   mode: 'server' | 'socket' | 'none' | string;
   server_url: string | null;
   socket_path: string | null;
   token_configured: boolean;
   token_masked: string | null;
-  connected: boolean;
+  connected: boolean | null;
   last_check_ms: number | null;
   last_error: string | null;
   default_rooms_sync_ms: number | null;
@@ -204,6 +215,7 @@ export interface SettingsUpdateRequest {
 }
 
 export interface HubTestResponse {
+  device?: HubDevice | null;
   ok: boolean;
   message: string;
   latency_ms: number;

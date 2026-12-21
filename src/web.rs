@@ -442,6 +442,7 @@ async fn hub_test(State(state): State<SharedState>) -> Result<Json<serde_json::V
         "ok": outcome.ok,
         "message": outcome.message,
         "latency_ms": outcome.latency_ms,
+        "device": outcome.device,
     })))
 }
 

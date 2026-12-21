@@ -51,7 +51,8 @@ use crate::{
     bilibili::{self, AccountFailure, Session},
     capture::{self, Capture, Phase, RecentDanmaku},
     hub::{
-        device_login, DeviceLoginCredentials, HubClient, HubDefaultRoom, HubEndpoint, RoomsResponse,
+        device_login, DeviceLoginCredentials, HubClient, HubDefaultRoom, HubDevice, HubEndpoint,
+        HubTestResult, RoomsResponse,
     },
     pipeline::{
         detect_ffmpeg, DanmakuContextItem, PipelineStageState, RoomPipelineStatus, Secret,
@@ -1067,6 +1068,7 @@ pub struct HubStatusView {
     pub last_error: Option<String>,
     pub default_rooms_sync_ms: Option<i64>,
     pub default_rooms_count: usize,
+    pub device: Option<HubDevice>,
 }
 
 /// 控制台首页的状态总览。
@@ -1170,9 +1172,10 @@ pub struct QrStatusView {
     pub account: Option<AccountView>,
 }
 
-/// 连通性测试的三项结果，对应 `POST /api/v1/hub/test`。
+/// 连通性测试结果，对应 `POST /api/v1/hub/test`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubTestOutcome {
+    pub device: Option<HubDevice>,
     pub ok: bool,
     pub message: String,
     pub latency_ms: u64,
@@ -1227,6 +1230,7 @@ struct RoomExitEvent {
 
 #[derive(Clone, Debug, Default)]
 struct HubHealth {
+    device: Option<HubDevice>,
     connected: Option<bool>,
     last_check_ms: Option<i64>,
     last_error: Option<String>,
@@ -1771,7 +1775,9 @@ impl RecorderRuntime {
                 } else if recovered {
                     info!("上传已恢复");
                 }
-                self.note_hub_contact(true, None);
+                if *sent > 0 {
+                    self.note_hub_contact(true, None);
+                }
             }
             Err(error) => {
                 // 传输层错误（连不上、超时）说明中心站不可达；被拒绝、载荷
@@ -1858,15 +1864,30 @@ impl RecorderRuntime {
         let Ok(Some(client)) = HubClient::from_settings(&settings) else {
             return;
         };
-        let result = client.test_connection().await;
-        // 只要 /health 有响应就算「连得上」；令牌被拒是另一个问题，写进 last_error。
+        let result = client.probe(settings.hub_default_rooms_enabled).await;
+        if !self.record_probe(&settings, &result) || !settings.hub_default_rooms_enabled {
+            return;
+        }
+        if let Some(rooms) = result.rooms {
+            match self.apply_default_rooms(&rooms) {
+                Ok(_) => locked(&self.hub).default_rooms_sync_ms = Some(now_ms()),
+                Err(error) => warn!("同步默认房间失败：{error}"),
+            }
+        }
+    }
+
+    /// 请求期间可能已切换中心站或重新绑定，丢弃旧配置的响应。
+    fn record_probe(&self, settings: &RuntimeSettings, result: &HubTestResult) -> bool {
+        let inner = locked(&self.inner);
+        if &inner.settings != settings {
+            return false;
+        }
+        locked(&self.hub).device = result.device.clone();
         self.note_hub_contact(
             result.reachable,
             (!result.ok).then(|| result.message.clone()),
         );
-        if settings.hub_default_rooms_enabled && result.ok && client.token_configured() {
-            let _ = self.sync_default_rooms().await;
-        }
+        true
     }
 
     async fn reconcile_loop(weak: Weak<Self>) {
@@ -2649,6 +2670,7 @@ impl RecorderRuntime {
         {
             let mut inner = locked(&self.inner);
             inner.settings = settings.clone();
+            *locked(&self.hub) = HubHealth::default();
         }
         // 通知上传循环与同步循环重载配置：立刻换用新的中心站地址与设备凭据。
         let _ = self.settings_tx.send(settings.clone());
@@ -2668,17 +2690,20 @@ impl RecorderRuntime {
         let settings = self.settings();
         let Some(client) = HubClient::from_settings(&settings)? else {
             return Ok(HubTestOutcome {
+                device: None,
                 ok: false,
                 message: "尚未配置中心站地址（server_url 或 socket_path）".to_string(),
                 latency_ms: 0,
             });
         };
         let result = client.test_connection().await;
-        self.note_hub_contact(
-            result.reachable,
-            (!result.ok).then(|| result.message.clone()),
-        );
+        if !self.record_probe(&settings, &result) {
+            return Err(RuntimeError::Invalid(
+                "设置已变更，请重新测试连接".to_string(),
+            ));
+        }
         Ok(HubTestOutcome {
+            device: result.device,
             ok: result.ok,
             message: result.message,
             latency_ms: result.latency_ms,
@@ -2707,10 +2732,17 @@ impl RecorderRuntime {
             Ok(fetched) => fetched,
             Err(error) => {
                 let message = format!("拉取默认房间失败：{error}");
+                if error.rejected && self.settings() == settings {
+                    locked(&self.hub).device = None;
+                    self.note_hub_contact(true, Some(message.clone()));
+                }
                 warn!("{message}");
                 return Ok(not_configured(&message));
             }
         };
+        if self.settings() != settings {
+            return Ok(not_configured("设置已变更，请重新同步"));
+        }
         let (synced_count, message) = match fetched {
             // 老版本中心站没有这个接口：不是错误，节点照常工作。
             RoomsResponse::NotFound => (
@@ -2822,6 +2854,7 @@ impl RecorderRuntime {
             last_error: health.last_error,
             default_rooms_sync_ms: health.default_rooms_sync_ms,
             default_rooms_count,
+            device: health.device,
         })
     }
 
@@ -2957,10 +2990,10 @@ impl RecorderRuntime {
             }
         }
         // 手动改了地址或凭据：之前账号绑定设备的信息不再对应，清掉避免展示过期归属。
-        if settings.server_url != before.server_url
+        let hub_changed = settings.server_url != before.server_url
             || settings.socket_path != before.socket_path
-            || settings.node_token != before.node_token
-        {
+            || settings.node_token != before.node_token;
+        if hub_changed {
             settings.bound_device = None;
         }
         settings.pipeline.validate().map_err(invalid)?;
@@ -2973,6 +3006,9 @@ impl RecorderRuntime {
         {
             let mut inner = locked(&self.inner);
             inner.settings = settings.clone();
+            if hub_changed {
+                *locked(&self.hub) = HubHealth::default();
+            }
             inner.plan.set_capacity(settings.account_capacity);
         }
         // 上传循环与同步循环 watch 着这个通道，收到就重载配置。

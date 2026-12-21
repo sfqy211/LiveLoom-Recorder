@@ -14,6 +14,7 @@ import { formatLatency, formatNumber, formatRelative } from '../lib/format';
 import type { PageProps } from '../lib/page';
 import type {
   AiAnalysisSettings,
+  HubDevice,
   AudioSubtitleSettings,
   PipelineTestAsrRequest,
   PipelineTestAiRequest,
@@ -434,6 +435,7 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState<number | null>(null);
+  const [verifiedDevice, setVerifiedDevice] = useState<HubDevice | null>(null);
   const [hubBusy, setHubBusy] = useState<'test' | 'sync' | null>(null);
   const [hubResult, setHubResult] = useState<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   // 中心站账号登录并绑定设备：密码与邀请码只留在本地状态，绑定成功后立即清空。
@@ -466,6 +468,8 @@ export default function Settings({ refreshToken, health }: PageProps) {
     const nextForm = toForm(next);
     baseline.current = snapshot(nextForm);
     setSaved(next);
+    setVerifiedDevice(null);
+    setHubResult(null);
     setForm(nextForm);
     setErrors({});
   }, []);
@@ -632,6 +636,7 @@ export default function Settings({ refreshToken, health }: PageProps) {
     try {
       if (kind === 'test') {
         const result = await api.hub.test();
+        setVerifiedDevice(result.device ?? null);
         setHubResult({
           tone: result.ok ? 'ok' : 'danger',
           text: result.ok ? `${result.message || '连接成功'}（${formatLatency(result.latency_ms)}）` : result.message || '连接失败',
@@ -639,9 +644,11 @@ export default function Settings({ refreshToken, health }: PageProps) {
       } else {
         const result = await api.hub.sync();
         const summary = `${result.message || (result.ok ? '同步完成' : '同步失败')}，共 ${formatNumber(result.synced_count)} 个房间`;
+        if (!result.ok) setVerifiedDevice(null);
         setHubResult({ tone: result.ok ? 'ok' : 'danger', text: summary });
       }
     } catch (error) {
+      setVerifiedDevice(null);
       setHubResult({ tone: 'danger', text: errorMessage(error) });
     } finally {
       setHubBusy(null);
@@ -1059,28 +1066,39 @@ export default function Settings({ refreshToken, health }: PageProps) {
               }
               description="用万象台账号登录并自动为这台机器签发设备凭据。绑定后无需手工复制节点令牌，采集到的弹幕、字幕与 AI 报告都会归到该账号名下。"
               actions={
-                saved?.device ? (
-                  <Badge tone="ok" dot>
-                    已绑定
+                verifiedDevice ? (
+                  <Badge tone="ok" dot>已验证</Badge>
+                ) : saved?.device ? (
+                  <Badge tone="muted" outline>
+                    已保存
                   </Badge>
                 ) : (
                   <Badge tone="muted" outline>
-                    未绑定
+                    {saved?.token_configured ? '待验证' : '未绑定'}
                   </Badge>
                 )
               }
             />
-            {saved?.device ? (
+            {verifiedDevice ? (
               <div className="notice notice--ok" role="status">
                 <IconCheck size={16} />
                 <span className="notice__text">
-                  已绑定账号 <strong>{saved.device.account_username}</strong> · 设备「{saved.device.name}」 · 设备 ID{' '}
+                  <strong>{verifiedDevice.account?.username ?? '独立节点'}</strong> · 设备「{verifiedDevice.name}」 · <code>{verifiedDevice.id}</code>
+                  <br />
+                  中心站已接收弹幕 {formatNumber(verifiedDevice.batches)} 批 · 字幕 {formatNumber(verifiedDevice.subtitle_batches)} 批 · AI 报告 {formatNumber(verifiedDevice.analysis_reports)} 份
+                </span>
+              </div>
+            ) : saved?.device ? (
+              <div className="notice notice--info" role="status">
+                <IconCheck size={16} />
+                <span className="notice__text">
+                  本地绑定记录 <strong>{saved.device.account_username}</strong> · 设备「{saved.device.name}」 · 设备 ID{' '}
                   <code>{saved.device.id}</code> · 绑定于 {formatRelative(saved.device.bound_at_ms, now)}
                 </span>
               </div>
             ) : (
               <p className="section-note">
-                还没有通过账号绑定设备。可以继续在上方手动填写节点令牌，或者在下面用万象台账号一键绑定。
+                {saved?.token_configured ? '点击上方「测试连接」查看设备归属和中心站已接收的数量。' : '可在上方手动填写节点令牌，或在下方用万象台账号绑定。'}
               </p>
             )}
             <InfoNotice tone="info">

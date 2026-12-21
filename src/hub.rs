@@ -433,6 +433,24 @@ impl std::fmt::Display for RoomsError {
 
 impl std::error::Error for RoomsError {}
 
+/// 中心站确认的设备与入库数量。只反序列化控制台需要的字段。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HubDevice {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub created_at_ms: i64,
+    pub account: Option<HubAccount>,
+    pub batches: u64,
+    pub subtitle_batches: u64,
+    pub analysis_reports: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HubAccount {
+    pub username: String,
+    pub role: String,
+}
+
 /// 连通性测试结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubTestResult {
@@ -445,6 +463,8 @@ pub struct HubTestResult {
     pub reachable: bool,
     /// 中心站下发的默认房间数；没有探测或接口不可用时为 `None`。
     pub default_rooms: Option<usize>,
+    pub device: Option<HubDevice>,
+    pub(crate) rooms: Option<Vec<HubDefaultRoom>>,
 }
 
 /// 请求中心站受保护接口的客户端。
@@ -543,12 +563,34 @@ impl HubClient {
         self.request_default_rooms().await
     }
 
-    /// 测试与中心站的连接。
-    ///
-    /// 先打 `GET /health` 量延迟、确认可达；可达且配了令牌时再探一下默认房间
-    /// 接口，顺便验证令牌是否被接受。404 视为健康——那只是中心站还没上线
-    /// 这个接口。
+    /// 旧版中心站没有自查接口，继续用默认房间接口验证令牌。
+    async fn device_me(&self) -> Result<Option<HubDevice>, String> {
+        let response = self
+            .client
+            .get(self.endpoint.url("api/v1/recorder/me"))
+            .bearer_auth(self.bearer())
+            .send()
+            .await
+            .map_err(describe_error)?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Err(format!(
+                "节点令牌被中心站拒绝（HTTP {status}），请重新绑定设备或更换令牌"
+            )),
+            status if status.is_success() => response
+                .json()
+                .await
+                .map(Some)
+                .map_err(|_| "设备自查响应格式错误".to_string()),
+            status => Err(format!("设备自查失败（HTTP {status}）")),
+        }
+    }
+
     pub async fn test_connection(&self) -> HubTestResult {
+        self.probe(true).await
+    }
+
+    pub(crate) async fn probe(&self, fetch_rooms: bool) -> HubTestResult {
         let started = Instant::now();
         let health = self.client.get(self.endpoint.health_url()).send().await;
         let latency_ms = elapsed_ms(started);
@@ -572,41 +614,52 @@ impl HubClient {
             return HubTestResult::success(
                 "已连接中心站；尚未配置节点令牌，上传与默认房间同步不可用".to_string(),
                 latency_ms,
-                None,
             );
         }
-        match self.request_default_rooms().await {
-            Ok(RoomsResponse::Rooms(rooms)) => HubTestResult::success(
-                format!("已连接中心站，中心站下发 {} 个默认房间", rooms.len()),
-                latency_ms,
-                Some(rooms.len()),
-            ),
-            Ok(RoomsResponse::NotFound) => HubTestResult::success(
-                "已连接中心站（服务端暂未提供默认房间下发接口）".to_string(),
-                latency_ms,
-                Some(0),
-            ),
-            Err(error) if error.rejected => HubTestResult::reachable_failure(
-                format!("已连接中心站，但{}", error.message),
-                latency_ms,
-            ),
-            Err(error) => HubTestResult::success(
-                format!("已连接中心站，但默认房间接口不可用：{}", error.message),
-                latency_ms,
-                None,
-            ),
+        let device = match self.device_me().await {
+            Ok(device) => device,
+            Err(message) => return HubTestResult::reachable_failure(message, latency_ms),
+        };
+        let mut result = HubTestResult::success("已连接中心站".to_string(), latency_ms);
+        if fetch_rooms || device.is_none() {
+            match self.request_default_rooms().await {
+                Ok(RoomsResponse::Rooms(rooms)) => {
+                    result.message = format!("已连接中心站，中心站下发 {} 个默认房间", rooms.len());
+                    result.default_rooms = Some(rooms.len());
+                    result.rooms = Some(rooms);
+                }
+                Ok(RoomsResponse::NotFound) => {
+                    result.message = if device.is_some() {
+                        "已连接中心站（服务端暂未提供默认房间下发接口）".to_string()
+                    } else {
+                        "已连接中心站，旧版服务未提供设备自查和默认房间接口，无法验证令牌"
+                            .to_string()
+                    };
+                }
+                Err(error) if error.rejected => {
+                    return HubTestResult::reachable_failure(error.message, latency_ms);
+                }
+                Err(error) => {
+                    result.message =
+                        format!("已连接中心站，但默认房间接口不可用：{}", error.message);
+                }
+            }
         }
+        result.device = device;
+        result
     }
 }
 
 impl HubTestResult {
-    fn success(message: String, latency_ms: u64, default_rooms: Option<usize>) -> Self {
+    fn success(message: String, latency_ms: u64) -> Self {
         Self {
             ok: true,
             message,
             latency_ms,
             reachable: true,
-            default_rooms,
+            default_rooms: None,
+            device: None,
+            rooms: None,
         }
     }
 
@@ -618,6 +671,8 @@ impl HubTestResult {
             latency_ms,
             reachable: true,
             default_rooms: None,
+            device: None,
+            rooms: None,
         }
     }
 
@@ -629,6 +684,8 @@ impl HubTestResult {
             latency_ms,
             reachable: false,
             default_rooms: None,
+            device: None,
+            rooms: None,
         }
     }
 }
@@ -974,7 +1031,7 @@ mod tests {
         assert!(result.ok, "{}", result.message);
         assert_eq!(
             result.message,
-            "已连接中心站（服务端暂未提供默认房间下发接口）"
+            "已连接中心站，旧版服务未提供设备自查和默认房间接口，无法验证令牌"
         );
         assert!(client.fetch_default_rooms().await.unwrap().is_empty());
         server.abort();

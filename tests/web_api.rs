@@ -93,6 +93,7 @@ struct HubState {
 fn hub_router(state: Arc<HubState>) -> Router {
     Router::new()
         .route("/health", get(hub_health))
+        .route("/api/v1/recorder/me", get(hub_device))
         .route("/api/v1/node/rooms", get(hub_rooms))
         .route("/api/v1/batches", post(hub_batches))
         .with_state(state)
@@ -100,6 +101,19 @@ fn hub_router(state: Arc<HubState>) -> Router {
 
 async fn hub_health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn hub_device(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    state.tokens.lock().unwrap().push(authorization(&headers));
+    if matches!(*state.rooms_mode.lock().unwrap(), RoomsMode::Rejected) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!({
+        "id": "7e1409cc-bfa3-45d9-879a-830b15419aa1", "name": "台式机",
+        "created_at_ms": 1800000000000_i64, "account": {"username": "helper", "role": "contributor"},
+        "batches": 123, "subtitle_batches": 45, "analysis_reports": 6,
+        "token": TEST_TOKEN
+    })).into_response()
 }
 
 async fn hub_rooms(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
@@ -991,6 +1005,12 @@ async fn hub_test_reports_reachability_and_the_room_count() {
 
     // 状态里的中心站信息：连接正常，令牌只有打码值。
     let status = client.get("/api/v1/status").await.ok();
+    assert_eq!(tested["device"]["account"]["username"], "helper");
+    assert_eq!(tested["device"]["batches"], 123);
+    assert_eq!(tested["device"]["subtitle_batches"], 45);
+    assert_eq!(tested["device"]["analysis_reports"], 6);
+    assert!(!tested.to_string().contains(TEST_TOKEN));
+    assert_eq!(status["hub"]["device"], tested["device"]);
     assert_eq!(status["hub"]["mode"], "server");
     assert_eq!(status["hub"]["server_url"], format!("http://{address}"));
     assert_eq!(status["hub"]["connected"], true);
@@ -1079,6 +1099,12 @@ async fn hub_sync_merges_default_rooms_and_tolerates_an_older_hub() {
     // 令牌被拒：如实报告，房间不动。
     *hub_state.rooms_mode.lock().unwrap() = RoomsMode::Rejected;
     let synced = client.post("/api/v1/hub/sync").await.ok();
+    let rejected = client.get("/api/v1/status").await.ok();
+    assert_eq!(rejected["hub"]["device"], Value::Null);
+    assert!(rejected["hub"]["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("401"));
     assert_eq!(synced["ok"], false);
     assert!(synced["message"]
         .as_str()
@@ -1092,6 +1118,10 @@ async fn hub_sync_merges_default_rooms_and_tolerates_an_older_hub() {
             .unwrap()
             .contains("节点令牌被中心站拒绝"),
         "{tested}"
+    );
+    assert_eq!(
+        client.get("/api/v1/status").await.ok()["hub"]["device"],
+        Value::Null
     );
     assert_eq!(room_ids(&client).await, vec![102, 103]);
     console.close().await;
