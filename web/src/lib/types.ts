@@ -110,7 +110,7 @@ export interface StatusResponse {
   pipeline_rooms?: PipelineRoomStatus[];
 }
 
-export type AsrProvider = 'openai_compatible' | 'local_whisper' | string;
+export type AsrProvider = 'openai_compatible' | 'local_whisper' | 'local_sherpa' | string;
 
 export interface AudioSubtitleSettings {
   enabled: boolean;
@@ -118,6 +118,7 @@ export interface AudioSubtitleSettings {
   base_url: string;
   api_key_configured: boolean;
   model: string;
+  local_model_dir: string;
   language: string;
   chunk_secs: number;
   skip_silence: boolean;
@@ -333,6 +334,7 @@ export interface PipelineTestAsrRequest {
   api_key?: string;
   model?: string;
   provider?: string;
+  local_model_dir?: string;
   ffmpeg_path?: string;
 }
 

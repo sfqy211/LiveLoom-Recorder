@@ -76,8 +76,13 @@ const PROVIDERS: ReadonlyArray<{ value: string; label: string; hint: string }> =
   },
   {
     value: 'local_whisper',
-    label: '本地 Whisper',
-    hint: '连接本机部署的 Whisper 服务，同样需要暴露 OpenAI 兼容接口；Base URL 填服务地址。',
+    label: '本地 Whisper 服务（OpenAI 兼容）',
+    hint: '连接本机部署的 Whisper 等服务，需要暴露 OpenAI 兼容接口；Base URL 填服务地址。',
+  },
+  {
+    value: 'local_sherpa',
+    label: '本地模型（sherpa-onnx）',
+    hint: '进程内加载 DeskRadio 同款模型目录，无需外部服务或 API Key。流式模型自动连续实时识别，离线模型按分片识别。',
   },
 ];
 
@@ -100,6 +105,7 @@ const FIELD_ID = {
   asr_base_url: 'set-asr-base-url',
   asr_api_key: 'set-asr-api-key',
   asr_model: 'set-asr-model',
+  asr_local_model_dir: 'set-asr-local-model-dir',
   asr_language: 'set-asr-language',
   asr_chunk_secs: 'set-asr-chunk-secs',
   asr_max_minutes: 'set-asr-max-minutes',
@@ -126,6 +132,7 @@ interface AsrForm {
   api_key: string;
   clear_api_key: boolean;
   model: string;
+  local_model_dir: string;
   language: string;
   chunk_secs: string;
   skip_silence: boolean;
@@ -163,6 +170,7 @@ const DEFAULT_ASR: AudioSubtitleSettings = {
   base_url: '',
   api_key_configured: false,
   model: 'whisper-1',
+  local_model_dir: '',
   language: 'zh',
   chunk_secs: 60,
   skip_silence: true,
@@ -199,6 +207,7 @@ function toForm(settings: SettingsResponse): FormState {
       api_key: '',
       clear_api_key: false,
       model: asr.model,
+      local_model_dir: asr.local_model_dir ?? '',
       language: asr.language,
       chunk_secs: String(asr.chunk_secs),
       skip_silence: asr.skip_silence,
@@ -239,6 +248,7 @@ function snapshot(form: FormState): string {
       api_key_set: form.asr.api_key.trim() !== '',
       clear_api_key: form.asr.clear_api_key,
       model: form.asr.model.trim(),
+      local_model_dir: form.asr.local_model_dir.trim(),
       language: form.asr.language.trim(),
       chunk_secs: form.asr.chunk_secs.trim(),
       skip_silence: form.asr.skip_silence,
@@ -300,10 +310,13 @@ function validate(form: FormState): Validated {
   const asr = form.asr;
   const asrBaseUrl = asr.base_url.trim();
   const asrModel = asr.model.trim();
+  const asrLocalModelDir = asr.local_model_dir.trim();
+  const asrIsLocalModel = asr.provider === 'local_sherpa';
   const language = asr.language.trim();
   const ffmpegPath = asr.ffmpeg_path.trim();
-  if (asr.enabled && !isHttpUrl(asrBaseUrl)) errors.asr_base_url = '启用音频字幕识别需要填写 http(s) 开头的 Base URL';
-  if (asr.enabled && !asrModel) errors.asr_model = '启用音频字幕识别需要填写模型名';
+  if (asr.enabled && asrIsLocalModel && !asrLocalModelDir) errors.asr_local_model_dir = '使用本地模型需要填写本地模型目录';
+  if (asr.enabled && !asrIsLocalModel && !isHttpUrl(asrBaseUrl)) errors.asr_base_url = '启用音频字幕识别需要填写 http(s) 开头的 Base URL';
+  if (asr.enabled && !asrIsLocalModel && !asrModel) errors.asr_model = '启用音频字幕识别需要填写模型名';
   if (!language || [...language].length > 16) errors.asr_language = '语言不能为空，且不能超过 16 个字符';
   const chunkSecs = integer(asr.chunk_secs, LIMITS.chunk_secs);
   if (chunkSecs === null) errors.asr_chunk_secs = rangeError(LIMITS.chunk_secs, ' 秒');
@@ -345,6 +358,7 @@ function validate(form: FormState): Validated {
               provider: asr.provider,
               base_url: asrBaseUrl,
               model: asrModel,
+              local_model_dir: asrLocalModelDir,
               language,
               chunk_secs: chunkSecs,
               skip_silence: asr.skip_silence,
@@ -387,6 +401,7 @@ function buildAsrTestBody(form: FormState): PipelineTestAsrRequest {
     api_key: filled(form.asr.api_key),
     provider: form.asr.provider,
     model: filled(form.asr.model),
+    local_model_dir: filled(form.asr.local_model_dir),
     ffmpeg_path: filled(form.asr.ffmpeg_path),
   };
 }
@@ -405,7 +420,7 @@ function buildAiTestBody(form: FormState): PipelineTestAiRequest {
  */
 function asrSignature(form: FormState): string {
   const asr = form.asr;
-  return JSON.stringify([asr.provider, asr.base_url.trim(), asr.model.trim(), asr.ffmpeg_path.trim(), asr.api_key.trim() !== '', asr.clear_api_key]);
+  return JSON.stringify([asr.provider, asr.base_url.trim(), asr.model.trim(), asr.local_model_dir.trim(), asr.ffmpeg_path.trim(), asr.api_key.trim() !== '', asr.clear_api_key]);
 }
 
 function aiSignature(form: FormState): string {
@@ -734,9 +749,17 @@ export default function Settings({ refreshToken, health }: PageProps) {
     const config = kind === 'asr' ? form.asr : form.ai;
     const signature = kind === 'asr' ? asrSignature(form) : aiSignature(form);
 
-    // 明显写错的地址不必等节点打回，校验口径与保存时一致。
+    // 明显写错的参数不必等节点打回，校验口径与保存时一致。
     const baseUrl = config.base_url.trim();
-    if (baseUrl && !isHttpUrl(baseUrl)) {
+    if (kind === 'asr' && form.asr.provider === 'local_sherpa' && !form.asr.local_model_dir.trim()) {
+      const text = '使用本地模型需要填写本地模型目录';
+      setErrors((prev) => ({ ...prev, asr_local_model_dir: text }));
+      document.getElementById(FIELD_ID.asr_local_model_dir)?.focus();
+      setTestResult(kind, { ok: false, text, latencyMs: null, signature });
+      toast.error(`${name} 连接失败：${text}`);
+      return;
+    }
+    if ((kind !== 'asr' || form.asr.provider !== 'local_sherpa') && baseUrl && !isHttpUrl(baseUrl)) {
       const text = 'Base URL 必须是 http:// 或 https:// 开头的完整地址';
       setErrors((prev) => {
         const next = { ...prev };
@@ -1242,47 +1265,68 @@ export default function Settings({ refreshToken, health }: PageProps) {
                   <p className="field__hint">{PROVIDERS.find((provider) => provider.value === form.asr.provider)?.hint}</p>
                 </div>
 
-                <TextField
-                  id={FIELD_ID.asr_base_url}
-                  label="Base URL"
-                  mono
-                  value={form.asr.base_url}
-                  onChange={(value) => {
-                    updateAsr('base_url', value);
-                    clearError('asr_base_url');
-                  }}
-                  placeholder="https://api.openai.com/v1"
-                  autoComplete="url"
-                  error={errors.asr_base_url}
-                />
-                <SecretField
-                  id={FIELD_ID.asr_api_key}
-                  label="API Key"
-                  configured={Boolean(saved?.pipeline.audio_subtitle.api_key_configured)}
-                  masked={null}
-                  value={form.asr.api_key}
-                  clearing={form.asr.clear_api_key}
-                  onChange={(value) => {
-                    updateAsr('api_key', value);
-                    if (value) updateAsr('clear_api_key', false);
-                  }}
-                  onClear={() => updateAsr('clear_api_key', true)}
-                  onUndoClear={() => updateAsr('clear_api_key', false)}
-                  placeholder={saved?.pipeline.audio_subtitle.api_key_configured ? '留空保持不变' : 'sk-…'}
-                />
-                <div className="form-grid">
+                {form.asr.provider === 'local_sherpa' ? (
                   <TextField
-                    id={FIELD_ID.asr_model}
-                    label="模型名"
+                    id={FIELD_ID.asr_local_model_dir}
+                    label="本地模型目录"
                     mono
-                    value={form.asr.model}
+                    value={form.asr.local_model_dir}
                     onChange={(value) => {
-                      updateAsr('model', value);
-                      clearError('asr_model');
+                      updateAsr('local_model_dir', value);
+                      clearError('asr_local_model_dir');
                     }}
-                    placeholder="whisper-1"
-                    error={errors.asr_model}
+                    placeholder="...\\models\\stt\\sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
+                    autoComplete="off"
+                    error={errors.asr_local_model_dir}
+                    hint="指向包含 .onnx 与 tokens.txt（或 tokenizer）的模型目录，格式与 DeskRadio 相同；流式模型会自动连续识别。"
                   />
+                ) : (
+                  <>
+                    <TextField
+                      id={FIELD_ID.asr_base_url}
+                      label="Base URL"
+                      mono
+                      value={form.asr.base_url}
+                      onChange={(value) => {
+                        updateAsr('base_url', value);
+                        clearError('asr_base_url');
+                      }}
+                      placeholder="https://api.openai.com/v1"
+                      autoComplete="url"
+                      error={errors.asr_base_url}
+                    />
+                    <SecretField
+                      id={FIELD_ID.asr_api_key}
+                      label="API Key"
+                      configured={Boolean(saved?.pipeline.audio_subtitle.api_key_configured)}
+                      masked={null}
+                      value={form.asr.api_key}
+                      clearing={form.asr.clear_api_key}
+                      onChange={(value) => {
+                        updateAsr('api_key', value);
+                        if (value) updateAsr('clear_api_key', false);
+                      }}
+                      onClear={() => updateAsr('clear_api_key', true)}
+                      onUndoClear={() => updateAsr('clear_api_key', false)}
+                      placeholder={saved?.pipeline.audio_subtitle.api_key_configured ? '留空保持不变' : 'sk-…'}
+                    />
+                  </>
+                )}
+                <div className="form-grid">
+                  {form.asr.provider !== 'local_sherpa' && (
+                    <TextField
+                      id={FIELD_ID.asr_model}
+                      label="模型名"
+                      mono
+                      value={form.asr.model}
+                      onChange={(value) => {
+                        updateAsr('model', value);
+                        clearError('asr_model');
+                      }}
+                      placeholder="whisper-1"
+                      error={errors.asr_model}
+                    />
+                  )}
                   <TextField
                     id={FIELD_ID.asr_language}
                     label="语言"
