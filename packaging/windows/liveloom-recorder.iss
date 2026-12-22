@@ -27,7 +27,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\..\dist\windows
 OutputBaseFilename=LiveLoom-Recorder-{#MyAppVersion}-windows-x64-setup
-Compression=lzma2/ultra64
+Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -42,6 +42,13 @@ Name: "autostart"; Description: "开机自动后台启动（静默常驻托盘�
 Name: "launchbrowser"; Description: "安装完成后立即启动并打开浏览器控制台"; GroupDescription: "启动选项:"
 
 [Files]
+#define AudioRoot "..\..\target\bundled-audio"
+Source: "{#AudioRoot}\models\zh\*"; DestDir: "{app}\models\zh"; Flags: ignoreversion
+Source: "{#AudioRoot}\models\ced\*"; DestDir: "{app}\models\ced"; Flags: ignoreversion
+Source: "{#AudioRoot}\models\zip\*"; DestDir: "{app}\models\zip"; Flags: ignoreversion
+Source: "{#AudioRoot}\ffmpeg\*"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion recursesubdirs
+Source: "{#AudioRoot}\Audio-Notice.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AudioRoot}\Apache-2.0.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

@@ -28,7 +28,9 @@ if (-not $SkipWeb) {
         } else {
             npm install
         }
+        if ($LASTEXITCODE) { throw "npm install failed" }
         npm run build
+        if ($LASTEXITCODE) { throw "Web build failed" }
     } finally {
         Pop-Location
     }
@@ -36,7 +38,10 @@ if (-not $SkipWeb) {
 
 Push-Location $RepoRoot
 try {
-    cargo build --release
+    cargo build --release --locked
+    if ($LASTEXITCODE) { throw "Recorder build failed" }
+    $assets = Join-Path $RepoRoot "target\bundled-audio"
+    & (Join-Path $PSScriptRoot "audio-assets.ps1") -Destination $assets
 
     $exePath = Join-Path $RepoRoot "target\release\liveloom-recorder.exe"
     if (-not (Test-Path $exePath)) {
@@ -50,12 +55,19 @@ try {
     $stageDir = Join-Path $env:TEMP ("liveloom-recorder-stage-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     try {
+        # Use the same audio-only layout as the installer, including on incremental builds.
+        $models = New-Item -ItemType Directory -Path (Join-Path $stageDir "models")
+        foreach ($key in @("zh", "ced", "zip")) {
+            Copy-Item -LiteralPath (Join-Path $assets "models\$key") -Recurse -Destination $models.FullName
+        }
+        Copy-Item -LiteralPath (Join-Path $assets "ffmpeg") -Recurse -Destination $stageDir
+        Copy-Item -LiteralPath (Join-Path $assets "Audio-Notice.txt"), (Join-Path $assets "Apache-2.0.txt") -Destination $stageDir
         Copy-Item $exePath (Join-Path $stageDir "liveloom-recorder.exe")
         Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md")
         Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $stageDir "LICENSE")
         $zipPath = Join-Path $outDir "LiveLoom-Recorder-$Version-windows-x64-portable.zip"
         if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-        Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
+        Compress-Archive -CompressionLevel Fastest -Path (Join-Path $stageDir "*") -DestinationPath $zipPath
         Write-Host "已生成便携包：$zipPath" -ForegroundColor Green
     } finally {
         Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue

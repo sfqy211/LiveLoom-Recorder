@@ -34,6 +34,7 @@ mime_guess = "2"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+rustfft = "6.4"
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 sherpa-onnx = "2.0"

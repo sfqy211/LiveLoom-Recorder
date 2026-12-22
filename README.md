@@ -53,7 +53,22 @@ volumes:
 
 启动后浏览器访问 `http://<服务器IP>:19610` 即可扫码登录 B 站账号并管理采集房间。
 
-### 方式三：命令行 / 源码运行
+### 方式三：Linux 原生发行包
+
+根据系统架构从 Releases 下载对应的 tar.gz 和校验文件，将整个压缩包解压到独立目录。以 v0.1.2 为例：
+
+~~~bash
+archive="LiveLoom-Recorder-0.1.2-linux-$(uname -m).tar.gz"
+sha256sum -c "$archive.sha256"
+mkdir -p liveloom-recorder
+tar -xzf "$archive" -C liveloom-recorder
+cd liveloom-recorder
+./liveloom-recorder --state ./data serve
+~~~
+
+控制台默认监听 127.0.0.1:19610。原生包面向 glibc Linux（推荐 Debian 12、Ubuntu 24.04 或更新版本），请保留程序旁边的 models 和 ffmpeg 目录。旧版单文件更新器只替换程序，首次升级请手动解压完整发行包到原安装目录。升级已有节点后可在「节点与管线设置」选择内置中文流式模型并开启演唱识别。
+
+### 方式四：命令行 / 源码运行
 
 ```sh
 # 构建内嵌前端（需 Node 22+）并启动控制台服务
@@ -101,6 +116,28 @@ LIVELOOM_NODE_TOKEN=lln_... liveloom-recorder --state ./data capture --config re
 # 离线回放原始命令，验证解析与批次生成
 liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 ```
+
+### 直播字幕与演唱时间轴
+
+Windows 安装包、便携包、Linux 发行包和 Docker 镜像均内置 FFmpeg、中文流式 Zipformer Small CTC INT8 和两级歌声模型。首次启动默认开启本地流式字幕和演唱识别。已有配置可以在「节点与管线设置」中选择本地识别、使用内置中文流式模型，并开启「识别演唱片段」。每个房间沿用音频字幕开关与时长上限。自定义模型需支持流式 ASR。源码运行可设置环境变量 LIVELOOM_MODELS_DIR 指向含 zh、ced、zip 的目录。
+
+AI 总结默认关闭。需要时在「节点与管线设置」填写 OpenAI 兼容 API 的 Base URL、模型名及服务所需的 API Key，再开启 AI 自动解析。升级时会关闭旧预览版自动启用的本地总结，已配置的 API 仍可使用。歌名提示只从开唱前后明确报幕且带书名号的字幕提取，标为待确认。新版上传含识别版本元数据，请先升级 Web。旧版 Web 的歌曲入口会拒收新字段。
+
+录制时一条双声道音频流同时提供字幕输入与歌声特征，按 20 秒推进并保留左右上下文。演唱结束通常约一分钟后定稿，断流时结算尾段。歌曲事件使用 Unix 毫秒，独立进入 SQLite 上传队列并发送到 POST /api/v1/songs。需配置中心站和节点凭据，场次详情的 songs 数组返回演唱区间。点击 Web 端「演唱片段」中的时间可查看同期弹幕。
+
+### 从录播提取歌曲候选
+
+```sh
+liveloom-recorder detect-songs --input live.mp4 --models ./models --subtitles live.srt --min-song-secs 60 > songs.json
+```
+
+需要 FFmpeg 和本地歌声模型包。可通过 `--ffmpeg` 指定程序路径，省略 `--subtitles` 时仅分析音频。
+模型根目录下的 `ced/` 和 `zip/` 各包含 `model.int8.onnx`、`class_labels_indices.csv` 和 `forest.json`。
+前两项分别来自 CED Tiny 和 Zipformer Small 的 AudioSet 模型。两份 `forest.json` 是配套的校准分类器，分别接收 324 和 336 维特征。Windows 包内的 models 目录已包含这些文件。
+
+输出的 `songs` 按录播时间排序，`start_ms` 和 `end_ms` 为相对录播起点的毫秒数，结束位置不含在区间内。
+默认先合并短暂停顿和最长 36 秒的连续音乐间奏，再保留跨度至少 60 秒且歌声占比至少一半的片段。
+`singing_ms` 只计判为歌声的时间。`needs_review` 标出依赖弱歌声判断的候选。播放的歌曲、跟唱和现场演唱均可能入选。
 
 ---
 
@@ -157,6 +194,8 @@ liveloom-recorder --state ./data replay --input ./fixtures/room.jsonl
 - `LiveLoom-Recorder-<version>-windows-x64-portable.zip` 与 `.sha256`；
 - `LiveLoom-Recorder-<version>-linux-x86_64.tar.gz` 与 `.sha256`；
 - `LiveLoom-Recorder-<version>-linux-aarch64.tar.gz` 与 `.sha256`。
+
+构建机按清单获取并校验模型和 FFmpeg，Linux 各架构直接从对应镜像导出原生包。发布前用空配置检查内置 ASR 和歌声检测能否启动，并确认 AI 总结默认关闭。CI 会同步锁文件中 Recorder 自身的版本，依赖项仍按锁文件构建。
 
 日常发版只需修改 `Cargo.toml` 版本号并提交，推送 `master` 后等待 Actions 完成即可在老节点控制台看到新版本并自动更新。
 

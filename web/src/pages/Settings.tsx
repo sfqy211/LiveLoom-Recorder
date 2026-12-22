@@ -136,6 +136,8 @@ interface AsrForm {
   language: string;
   chunk_secs: string;
   skip_silence: boolean;
+  detect_songs: boolean;
+  bundled_model_dir?: string | null;
   max_asr_minutes_per_session: string;
   ffmpeg_path: string;
 }
@@ -174,6 +176,7 @@ const DEFAULT_ASR: AudioSubtitleSettings = {
   language: 'zh',
   chunk_secs: 60,
   skip_silence: true,
+  detect_songs: false,
   max_asr_minutes_per_session: 300,
   ffmpeg_path: 'ffmpeg',
 };
@@ -211,6 +214,8 @@ function toForm(settings: SettingsResponse): FormState {
       language: asr.language,
       chunk_secs: String(asr.chunk_secs),
       skip_silence: asr.skip_silence,
+      detect_songs: asr.detect_songs ?? false,
+      bundled_model_dir: asr.bundled_model_dir,
       max_asr_minutes_per_session: String(asr.max_asr_minutes_per_session),
       ffmpeg_path: asr.ffmpeg_path,
     },
@@ -252,6 +257,7 @@ function snapshot(form: FormState): string {
       language: form.asr.language.trim(),
       chunk_secs: form.asr.chunk_secs.trim(),
       skip_silence: form.asr.skip_silence,
+      detect_songs: form.asr.detect_songs,
       max_asr_minutes_per_session: form.asr.max_asr_minutes_per_session.trim(),
       ffmpeg_path: form.asr.ffmpeg_path.trim(),
     },
@@ -362,6 +368,7 @@ function validate(form: FormState): Validated {
               language,
               chunk_secs: chunkSecs,
               skip_silence: asr.skip_silence,
+              detect_songs: asr.detect_songs,
               max_asr_minutes_per_session: maxAsrMinutes,
               ffmpeg_path: ffmpegPath,
               ...(asr.api_key.trim() ? { api_key: asr.api_key.trim() } : {}),
@@ -1206,7 +1213,7 @@ export default function Settings({ refreshToken, health }: PageProps) {
             />
             <InfoNotice tone="info">
               <strong>音频字幕识别与 AI 解析已经可用。</strong>
-              开启后，房间在采集弹幕的同时只拉取音轨，按分片时长切片：静音分片直接跳过，其余送 ASR 转写成字幕；字幕与弹幕再一起交给 AI
+              房间采集弹幕时同步提取音轨。本地流式模型可以同时识别字幕和演唱片段，其他引擎分片转写。开启 AI 后，字幕与弹幕可用于
               生成解析报告。这里的开关是全局默认值，每个房间都可以在「采集房间」页选择跟随全局、强制开启或关闭。
             </InfoNotice>
 
@@ -1266,6 +1273,22 @@ export default function Settings({ refreshToken, health }: PageProps) {
                 </div>
 
                 {form.asr.provider === 'local_sherpa' ? (
+                  <>
+                  {form.asr.bundled_model_dir && (
+                    <>
+                      <Button onClick={() => {
+                        updateAsr('local_model_dir', form.asr.bundled_model_dir ?? '');
+                        clearError('asr_local_model_dir');
+                      }}>使用内置中文流式模型</Button>
+                      <SwitchRow
+                        label="识别演唱片段"
+                        description="随本地流式字幕识别运行，合并间奏后保留至少 60 秒的片段，自动上传到场次时间轴。"
+                        checked={form.asr.detect_songs}
+                        onChange={(next) => updateAsr('detect_songs', next)}
+                        compact
+                      />
+                    </>
+                  )}
                   <TextField
                     id={FIELD_ID.asr_local_model_dir}
                     label="本地模型目录"
@@ -1278,8 +1301,9 @@ export default function Settings({ refreshToken, health }: PageProps) {
                     placeholder="...\\models\\stt\\sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
                     autoComplete="off"
                     error={errors.asr_local_model_dir}
-                    hint="指向包含 .onnx 与 tokens.txt（或 tokenizer）的模型目录，格式与 DeskRadio 相同；流式模型会自动连续识别。"
+                    hint="内置模型可直接使用，也可以选择其他 sherpa-onnx 模型目录。歌曲识别需要流式模型。"
                   />
+                  </>
                 ) : (
                   <>
                     <TextField
@@ -1434,6 +1458,7 @@ export default function Settings({ refreshToken, health }: PageProps) {
                   </div>
                 }
               >
+                <p className="field__hint">AI 总结默认关闭。启用后，字幕和选中的弹幕上下文会发送到你配置的对话 API。</p>
                 <TextField
                   id={FIELD_ID.ai_base_url}
                   label="Base URL"

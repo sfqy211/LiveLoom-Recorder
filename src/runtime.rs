@@ -885,7 +885,12 @@ fn segment_event(segment: local_asr::LocalRecognizedSegment) -> LocalStreamEvent
     }
 }
 
-fn local_stream_config_changed(rt: &RecorderRuntime, room_id: u64, configured_dir: &str) -> bool {
+fn local_stream_config_changed(
+    rt: &RecorderRuntime,
+    room_id: u64,
+    configured_dir: &str,
+    detect_songs: bool,
+) -> bool {
     let settings = rt.settings();
     let Ok(Some(room)) = rt.store.with(|store| store.managed_room(room_id)) else {
         return true;
@@ -895,7 +900,48 @@ fn local_stream_config_changed(rt: &RecorderRuntime, room_id: u64, configured_di
         return true;
     }
     let cfg = &settings.pipeline.audio_subtitle;
-    cfg.provider != PROVIDER_LOCAL_SHERPA || cfg.local_model_dir.trim() != configured_dir.trim()
+    cfg.detect_songs != detect_songs
+        || cfg.provider != PROVIDER_LOCAL_SHERPA
+        || cfg.local_model_dir.trim() != configured_dir.trim()
+}
+
+fn start_song_feed(
+    store: SharedStore,
+    live: LiveRoomInfo,
+    root: PathBuf,
+    start_ms: i64,
+) -> crate::singing::live::Feed {
+    crate::singing::live::Feed::start(
+        root,
+        start_ms,
+        move |start_ms, end_ms, singing_ms, needs_review, title_guess| {
+            let song_id = uuid::Uuid::new_v4().to_string();
+            let body = serde_json::json!({
+                "protocol_version":liveloom_contract::PROTOCOL_VERSION,
+                "song_id":song_id,
+                "streamer_uid":live.streamer_uid,
+                "room_id":live.room_id.to_string(),
+                "streamer_name":live.streamer_name,
+                "title":live.title,
+                "live_start_ms":live.live_start_ms,
+                "start_ms":start_ms,
+                "end_ms":end_ms,
+                "singing_ms":singing_ms,
+                "needs_review":needs_review,
+                "performance_type":"unknown",
+                "title_guess":title_guess,
+                "evidence":{"audio":true,"announced":title_guess.is_some()},
+            });
+            store.with(|db| {
+                db.enqueue_versioned(crate::pipeline::OutboxKind::Song, song_id, body)
+            })?;
+            info!(
+                room = live.room_id,
+                start_ms, end_ms, "演唱片段已加入上传队列"
+            );
+            Ok(())
+        },
+    )
 }
 
 /// 本地流式识别 worker：连续拉取 PCM → OnlineRecognizer → 把定稿片段/进度发给分析侧。
@@ -932,6 +978,7 @@ async fn local_streaming_worker_run(
     }
     let settings = rt_arc.settings();
     let cfg = settings.pipeline.audio_subtitle.clone();
+    let store = rt_arc.store.clone();
     drop(rt_arc);
     if cfg.provider != PROVIDER_LOCAL_SHERPA || cfg.local_model_dir.trim() != configured_dir.trim()
     {
@@ -945,10 +992,20 @@ async fn local_streaming_worker_run(
         headers: capture_headers(session, live.room_id),
         ffmpeg_path: cfg.ffmpeg_path.clone(),
     };
-    let mut stream = asr::start_pcm_stream(&request)
+    let song_models = if cfg.detect_songs {
+        crate::singing::bundled_models()
+    } else {
+        None
+    };
+    if cfg.detect_songs && song_models.is_none() {
+        warn!("找不到内置歌曲模型，继续识别字幕");
+    }
+    let mut stream = asr::start_pcm_channels(&request, song_models.is_some())
         .await
         .map_err(|error| AsrRunError::Retry(format!("抓取直播音频流失败：{error}")))?;
-    let stream_start_ms = now_ms();
+    let stream_start_ms = now_ms().max(live.live_start_ms);
+    let mut songs =
+        song_models.map(|root| start_song_feed(store, live.clone(), root, stream_start_ms));
     let mut recognizer = model
         .start_stream(stream_start_ms, &cfg.language)
         .map_err(|error| AsrRunError::Skip(format!("启动本地流式识别失败：{error}")))?;
@@ -958,6 +1015,9 @@ async fn local_streaming_worker_run(
     loop {
         if stop.load(Ordering::Relaxed) {
             if let Some(segment) = recognizer.finish() {
+                if let Some(feed) = songs.as_mut() {
+                    feed.subtitle(&segment);
+                }
                 let _ = tx.try_send(segment_event(segment));
             }
             return Ok(());
@@ -967,10 +1027,18 @@ async fn local_streaming_worker_run(
                 return Ok(());
             };
             let changed = rt_arc.is_shutting_down()
-                || local_stream_config_changed(&rt_arc, live.room_id, configured_dir);
+                || local_stream_config_changed(
+                    &rt_arc,
+                    live.room_id,
+                    configured_dir,
+                    cfg.detect_songs,
+                );
             drop(rt_arc);
             if changed {
                 if let Some(segment) = recognizer.finish() {
+                    if let Some(feed) = songs.as_mut() {
+                        feed.subtitle(&segment);
+                    }
                     let _ = tx.try_send(segment_event(segment));
                 }
                 return Ok(());
@@ -985,6 +1053,9 @@ async fn local_streaming_worker_run(
             Ok(Some(samples)) => samples,
             Ok(None) => {
                 if let Some(segment) = recognizer.finish() {
+                    if let Some(feed) = songs.as_mut() {
+                        feed.subtitle(&segment);
+                    }
                     let _ = tx.try_send(segment_event(segment));
                 }
                 return Err(AsrRunError::Retry("直播音频流已结束".to_string()));
@@ -996,7 +1067,15 @@ async fn local_streaming_worker_run(
         if samples.is_empty() {
             continue;
         }
+        let samples = if let Some(feed) = songs.as_mut() {
+            feed.accept(&samples)
+        } else {
+            samples
+        };
         for segment in recognizer.accept(&samples) {
+            if let Some(feed) = songs.as_mut() {
+                feed.subtitle(&segment);
+            }
             let _ = tx.try_send(segment_event(segment));
         }
         let fed_ms = recognizer.audio_ms();
@@ -1460,6 +1539,16 @@ enum AiRunError {
 }
 
 /// 用「上次分析之后新产出的字幕 + 同窗口弹幕」做一次 AI 解析并入队报告。
+async fn summarize(
+    input: &AnalysisInput,
+    config: &crate::pipeline::AiAnalysisConfig,
+    used: u64,
+) -> Result<analyzer::AnalysisOutcome> {
+    let endpoint = Endpoint::new(&config.base_url, &config.model).with_key(config.api_key.clone());
+    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())?;
+    Ok(analyzer::analyze(input, &client, config, used).await?)
+}
+
 async fn run_ai_analysis(
     rt: &RecorderRuntime,
     live: &LiveRoomInfo,
@@ -1519,14 +1608,11 @@ async fn run_ai_analysis(
         subtitles,
         danmaku,
     };
-    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
-    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
-        .map_err(|error| AiRunError::Skip(format!("AI 接口配置无效：{error}")))?;
     status.stage = PipelineStageState::Analyzing;
     let _ = rt
         .store
         .with(|store| store.save_pipeline_status(&status.room_id, status));
-    match analyzer::analyze(&input, &client, &cfg, status.chat_tokens_used).await {
+    match summarize(&input, &cfg, status.chat_tokens_used).await {
         Ok(outcome) => {
             if let Err(error) = rt
                 .store
@@ -1613,6 +1699,8 @@ pub struct AudioSubtitleView {
     pub language: String,
     pub chunk_secs: u64,
     pub skip_silence: bool,
+    pub detect_songs: bool,
+    pub bundled_model_dir: Option<String>,
     pub max_asr_minutes_per_session: u64,
     pub ffmpeg_path: String,
 }
@@ -1653,6 +1741,9 @@ impl From<&RuntimeSettings> for SettingsView {
                     language: audio.language.clone(),
                     chunk_secs: audio.chunk_secs,
                     skip_silence: audio.skip_silence,
+                    detect_songs: audio.detect_songs,
+                    bundled_model_dir: crate::singing::bundled_models()
+                        .map(|dir| local_asr::clean_path(&dir.join("zh"))),
                     max_asr_minutes_per_session: audio.max_asr_minutes_per_session,
                     ffmpeg_path: audio.ffmpeg_path.clone(),
                 },
@@ -1727,6 +1818,8 @@ pub struct AudioSubtitlePatch {
     pub chunk_secs: Option<u64>,
     #[serde(default)]
     pub skip_silence: Option<bool>,
+    #[serde(default)]
+    pub detect_songs: Option<bool>,
     #[serde(default)]
     pub max_asr_minutes_per_session: Option<u64>,
     #[serde(default)]
@@ -2374,7 +2467,23 @@ impl RecorderRuntime {
     ) -> Result<(RuntimeSettings, Vec<PendingImport>)> {
         let mut settings = store.with(|store| store.settings())?;
         let previous = settings.clone();
+        // 旧预览版首次启动时自动写入了本地总结配置。升级时关闭，等待用户指定 API。
+        let analysis = &mut settings.pipeline.ai_analysis;
+        if analysis.base_url.trim() == "local://summary" {
+            analysis.enabled = false;
+            analysis.base_url.clear();
+            analysis.model.clear();
+        }
         let first_run = !store.with(|store| store.settings_saved())?;
+        if first_run {
+            if let Some(dir) = crate::singing::bundled_models() {
+                let audio = &mut settings.pipeline.audio_subtitle;
+                audio.provider = PROVIDER_LOCAL_SHERPA.into();
+                audio.local_model_dir = local_asr::clean_path(&dir.join("zh"));
+                audio.enabled = true;
+                audio.detect_songs = true;
+            }
+        }
         let mut pending = Vec::new();
 
         // 中心站地址与 socket：只填空着的那个。
@@ -3758,6 +3867,9 @@ impl RecorderRuntime {
                 if let Some(value) = audio.chunk_secs {
                     config.chunk_secs = value;
                 }
+                if let Some(value) = audio.detect_songs {
+                    config.detect_songs = value;
+                }
                 if let Some(value) = audio.skip_silence {
                     config.skip_silence = value;
                 }
@@ -3826,6 +3938,7 @@ impl RecorderRuntime {
                 != settings.pipeline.audio_subtitle.local_model_dir
         {
             locked(&self.local_models).clear();
+            locked(&self.room_subtitles).clear();
         }
         // 上传循环与同步循环 watch 着这个通道，收到就重载配置。
         let _ = self.settings_tx.send(settings.clone());
@@ -4266,19 +4379,6 @@ impl RecorderRuntime {
             subtitles,
             danmaku,
         };
-        let endpoint =
-            Endpoint::new(&config.base_url, &config.model).with_key(config.api_key.clone());
-        let client = match OpenAiModelClient::new(endpoint, ClientOptions::default()) {
-            Ok(client) => client,
-            Err(error) => {
-                return Ok(AnalyzeNowOutcome {
-                    ok: false,
-                    message: format!("AI 接口配置无效：{error}"),
-                    report_summary: None,
-                });
-            }
-        };
-
         let _gate = self.analyze_gate.lock().await;
         let room_key = room_id.to_string();
         let mut status = self
@@ -4294,7 +4394,7 @@ impl RecorderRuntime {
             .store
             .with(|store| store.save_pipeline_status(&room_key, &status));
 
-        match analyzer::analyze(&input, &client, &config, status.chat_tokens_used).await {
+        match summarize(&input, &config, status.chat_tokens_used).await {
             Ok(outcome) => {
                 if let Err(error) = self
                     .store
@@ -5092,6 +5192,122 @@ mod tests {
             .expect("runtime should start")
     }
 
+    /// 在隔离的测试中心站运行。样本应包含至少 60 秒连续歌声，并含可转写的中文。
+    #[tokio::test]
+    #[ignore = "requires bundled audio assets, a local recording and an isolated Web node"]
+    async fn live_song_and_subtitles_round_trip() -> Result<()> {
+        use crate::pipeline::OutboxKind;
+        let dir = tempfile::tempdir()?;
+        let rt = start(dir.path(), RuntimeOptions::default()).await;
+        let live = LiveRoomInfo {
+            room_id: "224466".parse()?,
+            streamer_uid: "224467".into(),
+            streamer_name: "本地联调".into(),
+            title: "歌曲时间轴".into(),
+            live_start_ms: now_ms() - 600_000,
+        };
+        let root = crate::singing::bundled_models().context("missing model package")?;
+        let config = rt.settings().pipeline.audio_subtitle;
+        assert!(config.enabled && config.detect_songs);
+        let model = load_local_model(&rt, &config)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let request = asr::PcmStreamRequest::new(
+            std::env::var("LIVELOOM_TEST_SONG_AUDIO")?,
+            root.parent()
+                .unwrap()
+                .join("ffmpeg/bin/ffmpeg.exe")
+                .to_string_lossy(),
+        );
+        let mut stream = asr::start_pcm_channels(&request, true).await?;
+        let start_ms = live.live_start_ms + 15000;
+        let mut recognizer = model
+            .start_stream(start_ms, "zh")
+            .map_err(anyhow::Error::msg)?;
+        let mut feed = start_song_feed(rt.store.clone(), live.clone(), root, start_ms);
+        let mut segments = Vec::new();
+        while let Some(samples) = stream.read_samples(4092, Duration::from_secs(15)).await? {
+            for seg in recognizer.accept(&feed.accept(&samples)) {
+                feed.subtitle(&seg);
+                segments.push(SubtitleSegment::new(seg.start_ms, seg.end_ms, seg.text));
+            }
+        }
+        if let Some(seg) = recognizer.finish() {
+            feed.subtitle(&seg);
+            segments.push(SubtitleSegment::new(seg.start_ms, seg.end_ms, seg.text));
+        }
+        drop(feed);
+        assert!(!segments.is_empty());
+        let mut status = RoomPipelineStatus::new(live.room_id.to_string());
+        enqueue_subtitle_segments(
+            &rt,
+            &live,
+            &mut status,
+            start_ms,
+            start_ms + recognizer.audio_ms(),
+            &segments,
+        )
+        .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let ai = rt.settings().pipeline.ai_analysis;
+        assert!(!ai.enabled && ai.base_url.is_empty() && ai.model.is_empty());
+        let body = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                if let Some((_, json)) = rt
+                    .store
+                    .with(|s| s.next_batch_of_kind(OutboxKind::Song))
+                    .unwrap()
+                {
+                    break json;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        rt.store.with(|s| s.release_inflight())?;
+        let url = std::env::var("LIVELOOM_TEST_SONG_WEB")?;
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let token = std::env::var("LIVELOOM_TEST_SONG_TOKEN")?;
+        let uploader =
+            Uploader::for_endpoint(HubEndpoint::server(&url)?, Secret::from_raw(&token))?;
+        assert!(uploader.flush(&rt.store).await? >= 2);
+        let client = reqwest::Client::new();
+        let song: serde_json::Value = serde_json::from_str(&body)?;
+        let replay = client
+            .post(format!("{url}/api/v1/songs"))
+            .bearer_auth(&token)
+            .json(&song)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(replay["duplicate"], true);
+        let id = replay["session_id"].as_str().unwrap();
+        let detail = client
+            .get(format!("{url}/api/v1/sessions/{id}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(detail["subtitle_batches"], 1);
+        assert_eq!(detail["analysis_reports"], 0);
+        assert_eq!(detail["songs"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["songs"][0]["start_ms"], song["start_ms"]);
+        let first = song["start_ms"].as_i64().unwrap();
+        let last = song["end_ms"].as_i64().unwrap();
+        assert!(
+            first >= start_ms && last <= start_ms + recognizer.audio_ms() && last - first >= 60_000
+        );
+        println!(
+            "session={id} subtitles={} song={}..{} ms",
+            segments.len(),
+            first - start_ms,
+            last - start_ms
+        );
+        Ok(())
+    }
+
     /// 按浏览器发来的 JSON 构造房间补丁。
     fn patch(body: serde_json::Value) -> RoomPatch {
         serde_json::from_value(body).expect("room patch should deserialize")
@@ -5334,6 +5550,40 @@ mod tests {
         assert!(!stored.pipeline.audio_subtitle.api_key.is_set());
     }
 
+    #[test]
+    fn startup_retires_only_the_old_bundled_summary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SharedStore::open(dir.path())?;
+        let mut saved = store.with(|db| db.settings())?;
+        saved.pipeline.audio_subtitle.detect_songs = true;
+        let ai = &mut saved.pipeline.ai_analysis;
+        ai.enabled = true;
+        ai.base_url = "local://summary".into();
+        ai.model = "retired".into();
+        ai.analysis_interval_secs = 180;
+        store.with(|db| db.save_settings(&saved))?;
+        let (mut migrated, _) =
+            RecorderRuntime::seed(&store, dir.path(), &RuntimeOptions::default())?;
+        let ai = &migrated.pipeline.ai_analysis;
+        assert!(!ai.enabled && ai.base_url.is_empty() && ai.model.is_empty());
+        assert_eq!(ai.analysis_interval_secs, 180);
+        assert_eq!(
+            migrated.pipeline.audio_subtitle,
+            saved.pipeline.audio_subtitle
+        );
+        assert_eq!(store.with(|db| db.settings())?, migrated);
+
+        let api = &mut migrated.pipeline.ai_analysis;
+        api.enabled = true;
+        api.base_url = "https://example.com/v1".into();
+        api.model = "user-selected".into();
+        api.api_key = Secret::from_raw("example-key");
+        store.with(|db| db.save_settings(&migrated))?;
+        let (restored, _) = RecorderRuntime::seed(&store, dir.path(), &RuntimeOptions::default())?;
+        assert_eq!(restored, migrated);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn invalid_settings_are_rejected_without_saving() {
         let dir = tempfile::tempdir().unwrap();
@@ -5352,6 +5602,9 @@ mod tests {
             json!({ "pipeline": { "audio_subtitle": { "provider": "whatever" } } }),
             json!({ "pipeline": { "audio_subtitle": { "chunk_secs": 0 } } }),
             json!({ "pipeline": { "audio_subtitle": { "language": " " } } }),
+            json!({ "pipeline": { "ai_analysis": {
+                "enabled": true, "base_url": "local://summary", "model": "retired"
+            } } }),
             // 启用却没填基地址 / 模型。
             json!({ "pipeline": { "audio_subtitle": { "enabled": true } } }),
             json!({ "pipeline": { "ai_analysis": {

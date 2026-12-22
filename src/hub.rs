@@ -144,6 +144,10 @@ impl HubEndpoint {
         self.url(BATCHES_PATH)
     }
 
+    pub fn songs_url(&self) -> Url {
+        self.url("api/v1/songs")
+    }
+
     /// 字幕批次上传地址（Stage 2）。
     pub fn subtitles_url(&self) -> Url {
         self.url(SUBTITLES_PATH)

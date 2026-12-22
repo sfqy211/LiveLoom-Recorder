@@ -8,6 +8,8 @@ use anyhow::{bail, ensure, Context, Result};
 use liveloom_contract::Batch;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -108,6 +110,11 @@ impl Store {
              );
              -- Stage 2 流水线在每个房间的状态快照（转写进度、token 用量、最近一次出错）。
              -- 控制台展示用；重启后读回来，不用从零开始猜。
+             CREATE TABLE IF NOT EXISTS recognition_versions (
+                room TEXT NOT NULL, anchor INTEGER NOT NULL, kind TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, run_id TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(room,anchor,kind)
+             );
              CREATE TABLE IF NOT EXISTS pipeline_status (
                 room TEXT PRIMARY KEY, status TEXT NOT NULL
              );",
@@ -363,21 +370,114 @@ impl Store {
     pub fn enqueue_subtitle_batch(&self, batch: &SubtitleBatch) -> Result<String> {
         batch.validate().map_err(anyhow::Error::msg)?;
         let id = batch.batch_id.to_string();
-        self.insert_outbox(
-            OutboxKind::SubtitleBatch,
-            &id,
-            serde_json::to_string(batch)?,
+        self.enqueue_versioned(OutboxKind::SubtitleBatch, id, serde_json::to_value(batch)?)
+    }
+
+    pub fn enqueue_ai_analysis(&self, report: &AiAnalysisReport) -> Result<String> {
+        report.validate().map_err(anyhow::Error::msg)?;
+        self.enqueue_versioned(
+            OutboxKind::AiAnalysis,
+            Uuid::new_v4().to_string(),
+            serde_json::to_value(report)?,
         )
     }
 
-    /// 把一份 AI 分析报告整件入队，返回新生成的 outbox 行 id。
-    pub fn enqueue_ai_analysis(&self, report: &AiAnalysisReport) -> Result<String> {
-        report.validate().map_err(anyhow::Error::msg)?;
-        self.insert_outbox(
-            OutboxKind::AiAnalysis,
-            &Uuid::new_v4().to_string(),
-            serde_json::to_string(report)?,
-        )
+    // 版本信息和载荷一起落盘。重试使用原文，配置切换后不回写旧队列。
+    pub(crate) fn enqueue_versioned(
+        &self,
+        kind: OutboxKind,
+        id: String,
+        mut body: Value,
+    ) -> Result<String> {
+        let settings = self.settings()?.pipeline;
+        let room = body["room_id"].as_str().context("missing room")?.to_owned();
+        let anchor = body["live_start_ms"].as_i64().context("missing anchor")?;
+        let tx = self.0.unchecked_transaction()?;
+        let previous = |track: OutboxKind| -> Result<Option<(String, String, u32)>> {
+            Ok(tx.query_row("SELECT fingerprint,run_id,revision FROM recognition_versions WHERE room=? AND anchor=? AND kind=?",
+                params![room,anchor,track.as_str()],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional()?)
+        };
+        let mut input = None;
+        let (model, version, config) = match kind {
+            OutboxKind::SubtitleBatch => {
+                let cfg = &settings.audio_subtitle;
+                let bundled = crate::singing::bundled_models()
+                    .is_some_and(|root| root.join("zh") == Path::new(&cfg.local_model_dir));
+                let (model, version) = if cfg.provider == "local_sherpa" {
+                    if bundled {
+                        ("Zipformer Small CTC 中文", "2025-04-01 INT8")
+                    } else {
+                        ("本地 ASR", "自定义")
+                    }
+                } else {
+                    (cfg.model.as_str(), "自定义")
+                };
+                (
+                    model,
+                    version,
+                    json!([
+                        cfg.provider,
+                        cfg.model,
+                        cfg.language,
+                        cfg.local_model_dir,
+                        cfg.chunk_secs,
+                        cfg.skip_silence
+                    ]),
+                )
+            }
+            OutboxKind::AiAnalysis => {
+                input = previous(OutboxKind::SubtitleBatch)?.map(|r| r.1);
+                let cfg = &settings.ai_analysis;
+                (
+                    body["model"].as_str().unwrap_or("AI"),
+                    "1",
+                    json!([
+                        body["provider"],
+                        body["model"],
+                        cfg.include_danmaku_context,
+                        input
+                    ]),
+                )
+            }
+            OutboxKind::Song => (
+                "CED Tiny + Zipformer Small",
+                "2024-04 INT8",
+                json!([60, 36, 0.50]),
+            ),
+            OutboxKind::Batch => bail!("raw events have no model version"),
+        };
+        let model: String = model
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect::<String>()
+            .replace(['/', '\\'], "·");
+        let config_digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&config)?));
+        let mut meta = json!({"model":model,"model_version":version,"pipeline_version":"2",
+            "recorder_version":env!("CARGO_PKG_VERSION"),"config_digest":config_digest,"input_subtitle_run_id":input});
+        let fingerprint = meta.to_string();
+        let (run, revision) = match previous(kind)? {
+            Some((old, key, n)) if old == fingerprint => (key, n),
+            Some((_, _, n)) => (Uuid::new_v4().to_string(), n + 1),
+            None => (Uuid::new_v4().to_string(), 1),
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO recognition_versions VALUES(?,?,?,?,?,?)",
+            params![room, anchor, kind.as_str(), fingerprint, run, revision],
+        )?;
+        meta["run_id"] = json!(run);
+        meta["revision"] = json!(revision);
+        body["recognition"] = meta;
+        if kind == OutboxKind::SubtitleBatch {
+            body["coverage"] =
+                json!({"start_ms":body["window_start_ms"],"end_ms":body["window_end_ms"]});
+        }
+        tx.execute(
+            "INSERT INTO outbox(id,body,inflight,kind) VALUES(?1,?2,0,?3)",
+            params![id, body.to_string(), kind.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(id)
     }
 
     fn insert_outbox(&self, kind: OutboxKind, id: &str, body: String) -> Result<String> {

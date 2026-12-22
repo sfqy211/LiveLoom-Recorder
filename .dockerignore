@@ -1,11 +1,12 @@
 target/
 web/node_modules/
 web/dist/
+dist/
 .git/
 .gitignore
 data/
 recorder-data/
-packaging/
+packaging/windows/
 .github/
 *.log
 *.sqlite3*

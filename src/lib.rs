@@ -36,6 +36,7 @@ pub mod logs;
 pub mod pipeline;
 pub mod runtime;
 pub mod scheduler;
+pub mod singing;
 pub mod store;
 pub mod tray;
 pub mod update;

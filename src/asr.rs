@@ -2206,7 +2206,7 @@ impl PcmStreamRequest {
     }
 }
 
-fn pcm_ffmpeg_args(req: &PcmStreamRequest, headers: &str) -> Vec<OsString> {
+fn pcm_ffmpeg_args(req: &PcmStreamRequest, headers: &str, stereo: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error"]
         .map(OsString::from)
         .to_vec();
@@ -2218,7 +2218,17 @@ fn pcm_ffmpeg_args(req: &PcmStreamRequest, headers: &str) -> Vec<OsString> {
     args.push(req.stream_url.as_str().into());
     args.extend(
         [
-            "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            "0:a:0",
+            "-ac",
+            if stereo { "2" } else { "1" },
+            "-ar",
+            "16000",
+            "-f",
+            "f32le",
             "pipe:1",
         ]
         .map(OsString::from),
@@ -2252,6 +2262,12 @@ impl Drop for PcmStream {
 
 /// 启动连续 PCM 拉流（16 kHz 单声道 f32le，通过 stdout 管道输出）。
 pub async fn start_pcm_stream(req: &PcmStreamRequest) -> Result<PcmStream, AudioCaptureError> {
+    start_pcm_channels(req, false).await
+}
+pub(crate) async fn start_pcm_channels(
+    req: &PcmStreamRequest,
+    stereo: bool,
+) -> Result<PcmStream, AudioCaptureError> {
     if req.stream_url.trim().is_empty() {
         return Err(AudioCaptureError::InvalidRequest(
             "stream_url 不能为空".to_string(),
@@ -2261,7 +2277,7 @@ pub async fn start_pcm_stream(req: &PcmStreamRequest) -> Result<PcmStream, Audio
     let executable = resolve_executable(&req.ffmpeg_path)?;
     let mut command = tokio::process::Command::new(executable);
     command
-        .args(pcm_ffmpeg_args(req, &headers))
+        .args(pcm_ffmpeg_args(req, &headers, stereo))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2707,7 +2723,7 @@ mod tests {
     #[test]
     fn pcm_stream_args_output_raw_16k_mono_f32() {
         let req = PcmStreamRequest::new("https://example.com/live.flv", "ffmpeg");
-        let args: Vec<String> = pcm_ffmpeg_args(&req, "")
+        let args: Vec<String> = pcm_ffmpeg_args(&req, "", false)
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();

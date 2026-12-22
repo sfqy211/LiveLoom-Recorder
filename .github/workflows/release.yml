@@ -53,51 +53,19 @@ jobs:
             # master 分支推送：只有该版本的发布标签还不存在（即版本号刚变更）时才打包发布。
             if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
               echo "标签 ${tag} 已存在，版本号未变更，跳过打包发布。"
-            else
+            elif [ "$?" = 2 ]; then
               echo "检测到新版本 ${tag}，开始自动打包发布。"
               should_build=true
+            else
+              echo "查询远程版本标签失败" >&2
+              exit 1
             fi
           fi
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "should_build=${should_build}" >> "$GITHUB_OUTPUT"
-
-  docker:
-    name: Build & Push Linux Docker Image
-    needs: prepare
-    if: needs.prepare.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-qemu-action@v3
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=v${{ needs.prepare.outputs.version }}
-            type=raw,value=${{ needs.prepare.outputs.version }}
-            type=raw,value=latest
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "should_build=${should_build}"
+          } >> "$GITHUB_OUTPUT"
 
   windows:
     name: Build Windows Native Package (No WebView)
@@ -123,8 +91,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Align package version
+        run: python packaging/sync-version.py "${{ needs.prepare.outputs.version }}"
 
       - name: Install Inno Setup 6
         run: choco install innosetup -y
@@ -136,6 +104,12 @@ jobs:
         run: |
           $env:LIVELOOM_VERSION = $env:VERSION
           pwsh -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1 -Version $env:VERSION -SkipWeb
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $prefix = "dist\windows\LiveLoom-Recorder-$env:VERSION-windows-x64"
+          if (!(Test-Path "$prefix-setup.exe")) { throw "Setup installer missing" }
+          Expand-Archive -LiteralPath "$prefix-portable.zip" -DestinationPath "$env:RUNNER_TEMP\check"
+          python packaging/check-bundle.py "$env:RUNNER_TEMP\check"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem dist\windows\* -File | Where-Object { $_.Extension -in '.zip', '.exe' } | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
             "$hash  $($_.Name)" | Set-Content -Encoding ASCII -LiteralPath "$($_.FullName).sha256"
@@ -163,44 +137,52 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Align package version
+        run: python3 packaging/sync-version.py "${{ needs.prepare.outputs.version }}"
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          context: .
+          load: true
+          tags: recorder:release
+          cache-from: type=gha,scope=linux-${{ matrix.arch }}
+          cache-to: type=gha,scope=linux-${{ matrix.arch }},mode=max
 
-      - name: Build embedded Web console
-        working-directory: web
-        run: |
-          npm ci
-          npm run build
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-${{ matrix.arch }}
-
-      - name: Build release binary
-        run: cargo build --release --locked
-
-      - name: Package tarball & checksum
+      - name: Package and check native Linux bundle
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          out="dist/linux"
-          mkdir -p "$out"
+          test "$(uname -m)" = "$ARCH"
           stage="$(mktemp -d)"
-          trap 'rm -rf "$stage"' EXIT
-          cp target/release/liveloom-recorder "$stage/liveloom-recorder"
+          container="$(docker create recorder:release)"
+          trap 'docker rm -v "$container" >/dev/null; rm -rf "$stage"' EXIT
+          docker cp "$container:/opt/liveloom/." "$stage"
           cp README.md LICENSE "$stage/"
-          chmod 755 "$stage/liveloom-recorder"
-          archive="$out/LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz"
-          tar -C "$stage" -czf "$PWD/$archive" liveloom-recorder README.md LICENSE
-          (cd "$out" && sha256sum "LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz" > "LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz.sha256")
+          mkdir -p dist/linux
+          archive="LiveLoom-Recorder-${VERSION}-linux-${ARCH}.tar.gz"
+          tar -C "$stage" -czf "dist/linux/$archive" liveloom-recorder models ffmpeg README.md LICENSE Audio-Notice.txt Apache-2.0.txt
+          (cd dist/linux && sha256sum "$archive" > "$archive.sha256")
+          mkdir "$stage/check"
+          tar -xzf "dist/linux/$archive" -C "$stage/check"
+          python3 packaging/check-bundle.py "$stage/check"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:build-${GITHUB_RUN_ID}-${ARCH}"
+          docker tag recorder:release "$image"
+          docker push "$image"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -208,14 +190,36 @@ jobs:
           path: dist/linux/*
           if-no-files-found: error
 
+  docker:
+    name: Publish multi-architecture image
+    needs: [prepare, linux, windows]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge native images
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx imagetools create \
+            -t "$image:v$VERSION" -t "$image:$VERSION" -t "$image:latest" \
+            "$image:build-${GITHUB_RUN_ID}-x86_64" "$image:build-${GITHUB_RUN_ID}-aarch64"
+
   publish:
     name: Publish GitHub Release
-    needs: [prepare, windows, linux]
+    needs: [prepare, windows, linux, docker]
     if: needs.prepare.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: liveloom-recorder-*
           path: release-assets
           merge-multiple: true
 
@@ -228,17 +232,21 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh release-assets
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
           cat > release-notes.md <<EOF
           ## LiveLoom Recorder ${TAG}
 
           本版本由 GitHub Actions 在检测到版本号更新后自动打包发布。
+
+          Windows、Linux 和 Docker 均内置中文 ASR、歌声检测和 FFmpeg。AI 总结默认关闭，启用需自行配置 API。
+          Linux 请解压整个发行包，首次从单文件版本升级请保留原数据目录并手动安装完整包。
 
           ### 下载
           - Windows 安装包：\`LiveLoom-Recorder-${VERSION}-windows-x64-setup.exe\`（免管理员权限，原生无 WebView）
           - Windows 绿色便携包：\`LiveLoom-Recorder-${VERSION}-windows-x64-portable.zip\`
           - Linux x86_64：\`LiveLoom-Recorder-${VERSION}-linux-x86_64.tar.gz\`
           - Linux aarch64：\`LiveLoom-Recorder-${VERSION}-linux-aarch64.tar.gz\`
-          - Docker 镜像：\`ghcr.io/${{ github.repository }}:${TAG}\` 或 \`:latest\`
+          - Docker 镜像：\`${image}:${TAG}\` 或 \`:latest\`
 
           已安装的节点可在控制台「设置 → 版本与自动更新」中检查更新；开启自动更新的节点会自动下载对应平台包、校验 SHA-256、替换程序并重启。
           EOF

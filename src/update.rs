@@ -987,6 +987,22 @@ if [ ! -f "$newbin" ]; then
   echo "update archive missing liveloom-recorder"
   exit 1
 fi
+# Stage each packaged asset next to its destination so readers never see a partial file.
+install_dir="$(dirname "$target")"
+for dir in models/zh models/ced models/zip ffmpeg/bin ffmpeg; do
+  [ -d "$stage/$dir" ] || continue
+  mkdir -p "$install_dir/$dir" || exit 1
+  for file in "$stage/$dir/"*; do
+    [ -f "$file" ] || continue
+    dest="$install_dir/$dir/${file##*/}"
+    cp -p "$file" "$dest.new.$$" && mv -f "$dest.new.$$" "$dest" || exit 1
+  done
+done
+for notice in Audio-Notice.txt Apache-2.0.txt; do
+  if [ -f "$stage/$notice" ]; then
+    cp "$stage/$notice" "$install_dir/$notice" || exit 1
+  fi
+done
 tmp="$target.new.$$"
 old="$target.old.$$"
 if ! cp -f "$newbin" "$tmp"; then
@@ -1075,6 +1091,21 @@ try {
     Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
     $newExe = Join-Path $stage 'liveloom-recorder.exe'
     if (-not (Test-Path -LiteralPath $newExe)) { throw 'update archive missing liveloom-recorder.exe' }
+
+    # Only replace packaged assets. Keep local recordings and custom models intact.
+    $installDir = Split-Path -Parent $target
+    foreach ($item in @('models\ced','models\zip','models\zh','ffmpeg','Audio-Notice.txt','Apache-2.0.txt')) {
+      $source = Join-Path $stage $item
+      if (Test-Path -LiteralPath $source) {
+        $dest = Join-Path $installDir $item
+        if (Test-Path -LiteralPath $source -PathType Container) {
+          New-Item -ItemType Directory -Path $dest -Force | Out-Null
+          Copy-Item -Path (Join-Path $source '*') -Destination $dest -Recurse -Force
+        } else {
+          Copy-Item -LiteralPath $source -Destination $dest -Force
+        }
+      }
+    }
 
     $replaced = $false
     $lastError = $null

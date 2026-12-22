@@ -122,6 +122,8 @@ export interface AudioSubtitleSettings {
   language: string;
   chunk_secs: number;
   skip_silence: boolean;
+  detect_songs: boolean;
+  bundled_model_dir?: string | null;
   max_asr_minutes_per_session: number;
   ffmpeg_path: string;
 }

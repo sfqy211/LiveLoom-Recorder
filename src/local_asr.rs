@@ -119,7 +119,7 @@ struct ModelFiles {
 }
 
 /// Windows 的 canonicalize 会带 `\\?\` 前缀，sherpa-onnx 的 C 接口不认。
-fn clean_path(path: &Path) -> String {
+pub(crate) fn clean_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
 }

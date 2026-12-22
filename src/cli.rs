@@ -104,6 +104,8 @@ pub enum Action {
         #[command(flatten)]
         upload: UploadTarget,
     },
+    /// 从本地录播生成歌曲候选时间轴，输出 JSON。
+    DetectSongs(crate::singing::Options),
     /// Replay raw Bilibili commands and connection evidence from a JSONL file.
     Replay {
         #[arg(long)]
@@ -340,6 +342,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             };
             serve(cli, overrides).await
         }
+        Some(Action::DetectSongs(options)) => crate::singing::run(options),
         Some(action) => run_command(cli, action).await,
     }
 }
@@ -368,7 +371,7 @@ async fn run_command(cli: Cli, action: Action) -> Result<()> {
                 .await?;
             println!("uploaded {uploaded} batches");
         }
-        Action::Serve { .. } => unreachable!("serve is handled by `run`"),
+        Action::Serve { .. } | Action::DetectSongs(_) => unreachable!("handled by `run`"),
         Action::Capture {
             room,
             config,

@@ -4,14 +4,16 @@
 //! 「取一批、发一批、记结果」三件事，每一件都只在一瞬间持有数据库锁——
 //! 等中心站响应的时候锁是放开的，中心站再慢也不会卡住房间的录制。
 //!
-//! outbox 里有三类数据，各有各的接口，永远不混着发：
+//! outbox 里有四类数据，各有各的接口，永远不混着发：
 //!
 //! - 弹幕批次（Stage 1）→ `POST /api/v1/batches`
 //! - 字幕批次（Stage 2）→ `POST /api/v1/subtitles`
 //! - AI 分析报告（Stage 2）→ `POST /api/v1/analyses`
 //!
-//! 每一轮按上面的顺序把三类都过一遍。某一类出问题（接口 5xx、老版本中心站
-//! 没有这个接口）只影响它自己：其余两类照常上传，否则一个还没上线的接口
+//! - 演唱区间 → POST /api/v1/songs
+//!
+//! 每一轮按上面的顺序把各类都过一遍。某一类出问题（接口 5xx、老版本中心站
+//! 没有这个接口）只影响它自己：其余类型照常上传，否则一个还没上线的接口
 //! 就能把弹幕批次一起堵在本地。
 //!
 //! 中心站怎么拒绝，这里就怎么记：
@@ -35,20 +37,22 @@ const MISSING_TOKEN: &str = "set LIVELOOM_NODE_TOKEN to the credential issued fo
 /// 中心站明确表示「这批数据不收」的状态码。
 const REJECTED_STATUSES: [u16; 5] = [400, 409, 410, 413, 422];
 
-/// 每一轮补传检查的顺序：先发 Stage 1 的弹幕批次，再发 Stage 2 的两类产物。
-const OUTBOX_KINDS: [OutboxKind; 3] = [
+/// 每一轮补传检查的顺序：先发 Stage 1 的弹幕批次，再发 各类识别产物。
+const OUTBOX_KINDS: [OutboxKind; 4] = [
     OutboxKind::Batch,
     OutboxKind::SubtitleBatch,
     OutboxKind::AiAnalysis,
+    OutboxKind::Song,
 ];
 
-/// 上传 outbox 里全部三类数据的客户端：弹幕批次、字幕批次、AI 分析报告。
+/// 上传 outbox 里全部数据的客户端。
 #[derive(Clone)]
 pub struct Uploader {
     client: Client,
     batches: Url,
     subtitles: Url,
     analyses: Url,
+    songs: Url,
     token: Secret,
 }
 
@@ -92,6 +96,7 @@ impl Uploader {
             batches: endpoint.batches_url(),
             subtitles: endpoint.subtitles_url(),
             analyses: endpoint.analyses_url(),
+            songs: endpoint.songs_url(),
             token: Secret::from_raw(token),
         })
     }
@@ -116,6 +121,7 @@ impl Uploader {
             OutboxKind::Batch => &self.batches,
             OutboxKind::SubtitleBatch => &self.subtitles,
             OutboxKind::AiAnalysis => &self.analyses,
+            OutboxKind::Song => &self.songs,
         }
     }
 
@@ -125,7 +131,7 @@ impl Uploader {
 
     /// 把 outbox 里能发的数据都发一遍，返回送达的条数。
     ///
-    /// 三类数据都会过一遍。失败时在途标记会被清掉、错误写进
+    /// 各类数据都会过一遍。失败时在途标记会被清掉、错误写进
     /// `recorder_status.upload_error`：数据留在队列里等下一轮，不会因为一次失败
     /// 就永远取不走。
     pub async fn flush(&self, store: &SharedStore) -> Result<usize> {
@@ -138,7 +144,7 @@ impl Uploader {
         result
     }
 
-    /// 依次过完三类数据。
+    /// 依次过完各类数据。
     ///
     /// 某一类中途失败不打断其余两类；全部过完后，先报连接/鉴权类的失败，
     /// 再报「有载荷被拒」。两条都不成立才算成功。
@@ -213,6 +219,7 @@ fn noun_for(kind: OutboxKind) -> &'static str {
         OutboxKind::Batch => "Batch",
         OutboxKind::SubtitleBatch => "Subtitle batch",
         OutboxKind::AiAnalysis => "AI report",
+        OutboxKind::Song => "Song",
     }
 }
 

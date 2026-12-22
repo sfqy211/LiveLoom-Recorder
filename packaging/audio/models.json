@@ -1,0 +1,20 @@
+[
+  {
+    "key": "zh",
+    "group": "asr-models",
+    "name": "sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01",
+    "sha256": "b3b309f7ce4a737195fcc6963ea19b0653a7d3401580af5ae0d3e284cbb71f0b"
+  },
+  {
+    "key": "ced",
+    "group": "audio-tagging-models",
+    "name": "sherpa-onnx-ced-tiny-audio-tagging-2024-04-19",
+    "sha256": "84baf315b57d61aa69480c4fee878dab54cbc7be3e877db334e65d8b087e23c3"
+  },
+  {
+    "key": "zip",
+    "group": "audio-tagging-models",
+    "name": "sherpa-onnx-zipformer-small-audio-tagging-2024-04-15",
+    "sha256": "07e2fafcdcbc461f2816188d9b0bbafced12584030cf67d5652e549ef256a2c6"
+  }
+]

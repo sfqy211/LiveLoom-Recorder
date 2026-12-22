@@ -6,6 +6,13 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
+# 只在构建机下载模型及当前 CPU 架构的静态 FFmpeg。
+FROM rust:1-bookworm AS audio
+WORKDIR /assets
+COPY packaging/audio/ packaging/audio/
+COPY packaging/linux-assets.py packaging/
+RUN python3 packaging/linux-assets.py /bundle --arch "$(uname -m)"
+
 # 阶段 2：编译纯 Rust 后端（将 web/dist 直接嵌入二进制，运行时无需 Node 或外部 Web 服务器）
 FROM rust:1-bookworm AS build
 WORKDIR /src
@@ -17,14 +24,16 @@ RUN cargo build --release --locked
 # 阶段 3：极简运行镜像（适合 1Panel / 宝塔 / 群晖 / NAS 一键部署）
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 liveloom \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin liveloom \
     && mkdir -p /data \
     && chown -R liveloom:liveloom /data
 
-COPY --from=build /src/target/release/liveloom-recorder /usr/local/bin/liveloom-recorder
+COPY --from=audio /bundle/ /opt/liveloom/
+COPY --from=build /src/target/release/liveloom-recorder /opt/liveloom/liveloom-recorder
+RUN ln -s /opt/liveloom/liveloom-recorder /usr/local/bin/liveloom-recorder
 
 USER liveloom
 WORKDIR /data

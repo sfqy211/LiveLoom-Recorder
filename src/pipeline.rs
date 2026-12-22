@@ -148,6 +148,7 @@ pub struct AudioSubtitleConfig {
     pub chunk_secs: u64,
     /// 跳过静音分片，省额度也省时间。
     pub skip_silence: bool,
+    pub detect_songs: bool,
     /// 单场直播最多转写多少分钟的音频，防止忘关的直播把额度烧光。
     pub max_asr_minutes_per_session: u64,
     /// ffmpeg 可执行文件；`ffmpeg` 表示从 `PATH` 找。
@@ -166,6 +167,7 @@ impl Default for AudioSubtitleConfig {
             language: "zh".to_string(),
             chunk_secs: 60,
             skip_silence: true,
+            detect_songs: false,
             max_asr_minutes_per_session: 300,
             ffmpeg_path: "ffmpeg".to_string(),
         }
@@ -390,6 +392,8 @@ pub struct StoredAudioSubtitle {
     pub chunk_secs: u64,
     #[serde(default = "default_true")]
     pub skip_silence: bool,
+    #[serde(default)]
+    pub detect_songs: bool,
     #[serde(default = "default_max_asr_minutes")]
     pub max_asr_minutes_per_session: u64,
     #[serde(default = "default_ffmpeg_path")]
@@ -458,6 +462,7 @@ impl From<AudioSubtitleConfig> for StoredAudioSubtitle {
             language: config.language,
             chunk_secs: config.chunk_secs,
             skip_silence: config.skip_silence,
+            detect_songs: config.detect_songs,
             max_asr_minutes_per_session: config.max_asr_minutes_per_session,
             ffmpeg_path: config.ffmpeg_path,
         }
@@ -476,6 +481,7 @@ impl From<StoredAudioSubtitle> for AudioSubtitleConfig {
             language: stored.language,
             chunk_secs: stored.chunk_secs,
             skip_silence: stored.skip_silence,
+            detect_songs: stored.detect_songs,
             max_asr_minutes_per_session: stored.max_asr_minutes_per_session,
             ffmpeg_path: stored.ffmpeg_path,
         }
@@ -548,6 +554,7 @@ pub enum OutboxKind {
     SubtitleBatch,
     /// AI 分析报告（Stage 2）。
     AiAnalysis,
+    Song,
 }
 
 impl OutboxKind {
@@ -556,6 +563,7 @@ impl OutboxKind {
             OutboxKind::Batch => "batch",
             OutboxKind::SubtitleBatch => "subtitle_batch",
             OutboxKind::AiAnalysis => "ai_analysis",
+            OutboxKind::Song => "song",
         }
     }
 
@@ -572,6 +580,7 @@ impl FromStr for OutboxKind {
             "batch" => Ok(Self::Batch),
             "subtitle_batch" => Ok(Self::SubtitleBatch),
             "ai_analysis" => Ok(Self::AiAnalysis),
+            "song" => Ok(Self::Song),
             other => Err(format!("unknown outbox kind: {other}")),
         }
     }
@@ -1006,7 +1015,7 @@ pub fn detect_ffmpeg(ffmpeg_path: &str) -> bool {
     if path.is_absolute() || path.components().count() > 1 {
         return locate_explicit(path).is_some();
     }
-    match resolve_on_path(candidate) {
+    match resolve_ffmpeg(candidate) {
         Some(executable) => run_version_probe(executable),
         None => false,
     }
@@ -1030,6 +1039,14 @@ pub fn resolve_ffmpeg(ffmpeg_path: &str) -> Option<PathBuf> {
     let path = Path::new(candidate);
     if path.is_absolute() || path.components().count() > 1 {
         return locate_explicit(path);
+    }
+    if candidate == "ffmpeg" {
+        if let Some(bundled) = std::env::current_exe().ok().and_then(|exe| {
+            let dir = exe.parent()?.join("ffmpeg/bin");
+            locate_explicit(&dir.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX)))
+        }) {
+            return Some(bundled);
+        }
     }
     resolve_on_path(candidate)
 }
@@ -1292,6 +1309,7 @@ mod tests {
             OutboxKind::Batch,
             OutboxKind::SubtitleBatch,
             OutboxKind::AiAnalysis,
+            OutboxKind::Song,
         ] {
             assert_eq!(OutboxKind::parse(kind.as_str()), Some(kind));
             assert_eq!(kind.to_string(), kind.as_str());

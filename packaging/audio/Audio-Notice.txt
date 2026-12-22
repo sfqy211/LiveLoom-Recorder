@@ -1,0 +1,19 @@
+Audio models (Apache License 2.0, included in Apache-2.0.txt)
+Streaming Zipformer Small CTC ZH, Fangjun Kuang / k2-fsa
+https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01
+CED Tiny, Xiaomi MiLM Plus / mispeech
+https://huggingface.co/mispeech/ced-tiny
+Zipformer Small Audio Tagging, k2-fsa
+https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15
+INT8 ONNX exports from k2-fsa/sherpa-onnx, with LiveLoom classification metadata and separate calibration forests.
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/audio-tagging-models
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
+
+Windows: FFmpeg 7.0.2 essentials build, unmodified executable by Gyan Doshi.
+See ffmpeg/LICENSE and ffmpeg/README.txt for licensing and build information.
+https://github.com/GyanD/codexffmpeg/releases/tag/7.0.2
+https://ffmpeg.org/releases/ffmpeg-7.0.2.tar.xz
+
+Linux: FFmpeg 7.0.2 static builds, GPLv3 (ffmpeg/LICENSE).
+https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1
+https://ffmpeg.org/releases/ffmpeg-7.0.2.tar.xz
