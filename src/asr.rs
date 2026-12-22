@@ -10,10 +10,14 @@
 //! 2. **音频切块** [`capture_audio_chunk`]：ffmpeg 从直播流里抓一段音频
 //!    （16 kHz 单声道 48 kbps MP3），顺手用 `silencedetect` 找出静音区间。
 //!    整块几乎没有声音的分片就不送去转写，省额度也省时间。
+//! 3. **本地识别音频辅助**：把分片 MP3 解码成 16 kHz 单声道 f32
+//!    （[`decode_audio_file_to_mono16k`]），以及供本地流式模型使用的连续 PCM 流
+//!    （[`start_pcm_stream`]）。
 //!
-//! 本 crate 的 tokio 没有开 `process` 特性，所以子进程用 `std::process` 起，
-//! 由 [`FfmpegChild`] 在析构时兜底杀掉并回收：硬超时、任务被取消都不会留下
-//! 僵尸进程。逻辑与 `biliup` 的 `auto_clip/audio.rs` 同源（静音判定、切块区间）。
+//! 分片抓取用 `std::process` 起 ffmpeg，由 [`FfmpegChild`] 在析构时兜底杀掉并
+//! 回收；连续 PCM 流用 tokio 的 process 特性起子进程，析构时 `kill_on_drop`。
+//! 硬超时、任务被取消都不会留下僵尸进程。分片逻辑与 `biliup` 的
+//! `auto_clip/audio.rs` 同源（静音判定、切块区间）。
 
 use std::{
     collections::BTreeMap,
@@ -22,7 +26,10 @@ use std::{
     io::{BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, ChildStderr, Command, Stdio},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -2131,6 +2138,242 @@ fn finish_chunk(
     })
 }
 
+// ---------------------------------------------------------------------------
+// 本地识别音频辅助
+// ---------------------------------------------------------------------------
+
+/// 把一段音频文件解码成 16 kHz 单声道 f32 PCM（给本地离线模型用）。
+///
+/// 调用方应在 `spawn_blocking` 里调用，避免阻塞异步运行时。
+pub fn decode_audio_file_to_mono16k(
+    ffmpeg_path: &str,
+    input: &Path,
+) -> Result<Vec<f32>, AudioCaptureError> {
+    let executable = resolve_executable(ffmpeg_path)?;
+    let mut command = Command::new(executable);
+    command
+        .args(["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error"])
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(AudioCaptureError::Io)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail: String = redact_urls(stderr.trim()).chars().take(2_000).collect();
+        return Err(AudioCaptureError::Ffmpeg {
+            exit_code: output.status.code(),
+            detail: if detail.is_empty() {
+                "ffmpeg 没有输出错误信息".to_string()
+            } else {
+                detail
+            },
+        });
+    }
+    let mut samples = Vec::with_capacity(output.stdout.len() / 4);
+    for chunk in output.stdout.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(samples)
+}
+
+/// 连续 PCM 流的拉流请求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcmStreamRequest {
+    pub stream_url: String,
+    pub headers: BTreeMap<String, String>,
+    pub ffmpeg_path: String,
+}
+
+impl PcmStreamRequest {
+    pub fn new(stream_url: impl Into<String>, ffmpeg_path: impl Into<String>) -> Self {
+        Self {
+            stream_url: stream_url.into(),
+            headers: BTreeMap::new(),
+            ffmpeg_path: ffmpeg_path.into(),
+        }
+    }
+}
+
+fn pcm_ffmpeg_args(req: &PcmStreamRequest, headers: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error"]
+        .map(OsString::from)
+        .to_vec();
+    if !headers.is_empty() {
+        args.push("-headers".into());
+        args.push(headers.into());
+    }
+    args.push("-i".into());
+    args.push(req.stream_url.as_str().into());
+    args.extend(
+        [
+            "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le",
+            "pipe:1",
+        ]
+        .map(OsString::from),
+    );
+    args
+}
+
+/// 一条持续输出 16 kHz 单声道 f32 PCM 的 ffmpeg 子进程。
+///
+/// 模型流式识别直接消费 [`Self::read_samples`] 返回的采样；析构时子进程会被
+/// 杀掉并回收，不会在直播流卡住或任务取消时留下后台进程。
+pub struct PcmStream {
+    child: tokio::process::Child,
+    stdout: tokio::process::ChildStdout,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<()>,
+    pending: Vec<u8>,
+}
+
+impl fmt::Debug for PcmStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PcmStream").finish_non_exhaustive()
+    }
+}
+
+impl Drop for PcmStream {
+    fn drop(&mut self) {
+        self.stderr_task.abort();
+    }
+}
+
+/// 启动连续 PCM 拉流（16 kHz 单声道 f32le，通过 stdout 管道输出）。
+pub async fn start_pcm_stream(req: &PcmStreamRequest) -> Result<PcmStream, AudioCaptureError> {
+    if req.stream_url.trim().is_empty() {
+        return Err(AudioCaptureError::InvalidRequest(
+            "stream_url 不能为空".to_string(),
+        ));
+    }
+    let headers = build_ffmpeg_headers(&req.headers)?;
+    let executable = resolve_executable(&req.ffmpeg_path)?;
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args(pcm_ffmpeg_args(req, &headers))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().map_err(AudioCaptureError::Spawn)?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AudioCaptureError::Io(std::io::Error::other("ffmpeg stdout 不可用")))?;
+    let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+    let stderr_task = match child.stderr.take() {
+        Some(stderr) => {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut reader = stderr;
+                let mut buf = [0_u8; 4096];
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard =
+                                tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.extend_from_slice(&buf[..n]);
+                            if guard.len() > STDERR_TAIL_BYTES {
+                                let excess = guard.len() - STDERR_TAIL_BYTES;
+                                guard.drain(..excess);
+                            }
+                        }
+                    }
+                }
+            })
+        }
+        None => tokio::spawn(async {}),
+    };
+    Ok(PcmStream {
+        child,
+        stdout,
+        stderr_tail,
+        stderr_task,
+        pending: Vec::new(),
+    })
+}
+
+impl PcmStream {
+    fn error_detail(&self) -> String {
+        let guard = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cleaned = redact_urls(String::from_utf8_lossy(&guard).trim());
+        if cleaned.is_empty() {
+            "ffmpeg 没有输出错误信息".to_string()
+        } else {
+            cleaned
+        }
+    }
+
+    /// 读下一批 PCM 采样。
+    ///
+    /// `idle_timeout` 内没有收到任何数据就终止子进程并返回超时错误；流正常
+    /// 结束返回 `Ok(None)`，异常退出返回 [`AudioCaptureError::Ffmpeg`]。
+    pub async fn read_samples(
+        &mut self,
+        max_bytes: usize,
+        idle_timeout: Duration,
+    ) -> Result<Option<Vec<f32>>, AudioCaptureError> {
+        use tokio::io::AsyncReadExt;
+        let max_bytes = max_bytes.max(4);
+        let mut buf = vec![0_u8; max_bytes];
+        let read = tokio::time::timeout(idle_timeout, self.stdout.read(&mut buf)).await;
+        let n = match read {
+            Err(_) => {
+                let _ = self.child.kill().await;
+                return Err(AudioCaptureError::TimedOut {
+                    limit: idle_timeout,
+                });
+            }
+            Ok(Err(error)) => return Err(AudioCaptureError::Io(error)),
+            Ok(Ok(0)) => {
+                let status = self.child.wait().await.map_err(AudioCaptureError::Io)?;
+                if status.success() {
+                    return Ok(None);
+                }
+                return Err(AudioCaptureError::Ffmpeg {
+                    exit_code: status.code(),
+                    detail: self.error_detail(),
+                });
+            }
+            Ok(Ok(n)) => n,
+        };
+        let mut samples = Vec::new();
+        push_f32le_pending(&mut self.pending, &buf[..n], &mut samples);
+        Ok(Some(samples))
+    }
+}
+
+/// 把可能被管道拆开的 f32le 字节流拼成采样。
+fn push_f32le_pending(pending: &mut Vec<u8>, bytes: &[u8], out: &mut Vec<f32>) {
+    pending.extend_from_slice(bytes);
+    let complete = pending.len() / 4 * 4;
+    for chunk in pending[..complete].chunks_exact(4) {
+        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    pending.drain(..complete);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2443,5 +2686,36 @@ mod tests {
         assert!(matches!(error, AudioCaptureError::TimedOut { .. }));
         assert!(!output.exists(), "超时后不应留下半截音频文件");
         let _ = hold.join();
+    }
+
+    #[test]
+    fn pcm_f32le_reader_handles_split_samples() {
+        let input = [0.25_f32, -0.5, 1.0, 0.0];
+        let bytes: Vec<u8> = input.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut pending = Vec::new();
+        let mut out = Vec::new();
+        // 第一次只读到 5 字节：一个完整采样 + 1 字节残留
+        push_f32le_pending(&mut pending, &bytes[..5], &mut out);
+        assert_eq!(out, vec![0.25]);
+        assert_eq!(pending.len(), 1);
+        // 第二次读完剩下的字节：残留 + 新字节拼成其余 3 个采样
+        push_f32le_pending(&mut pending, &bytes[5..], &mut out);
+        assert_eq!(out, vec![0.25, -0.5, 1.0, 0.0]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pcm_stream_args_output_raw_16k_mono_f32() {
+        let req = PcmStreamRequest::new("https://example.com/live.flv", "ffmpeg");
+        let args: Vec<String> = pcm_ffmpeg_args(&req, "")
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let joined = args.join(" ");
+        assert!(joined.contains("-ar 16000"));
+        assert!(joined.contains("-ac 1"));
+        assert!(joined.contains("-f f32le"));
+        assert!(joined.contains("pipe:1"));
+        assert!(!joined.contains("silencedetect"));
     }
 }

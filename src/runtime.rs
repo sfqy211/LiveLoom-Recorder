@@ -55,9 +55,10 @@ use crate::{
         device_login, DeviceLoginCredentials, HubClient, HubDefaultRoom, HubDevice, HubEndpoint,
         HubTestResult, RoomsResponse,
     },
+    local_asr,
     pipeline::{
         detect_ffmpeg, AudioSubtitleConfig, DanmakuContextItem, PipelineStageState,
-        RoomPipelineStatus, Secret, SubtitleBatch, SubtitleSegment,
+        RoomPipelineStatus, Secret, SubtitleBatch, SubtitleSegment, PROVIDER_LOCAL_SHERPA,
     },
     scheduler::{self, Health, Scheduler},
     store::{
@@ -762,7 +763,13 @@ async fn fetch_audio_stream_url(session: &Session, room_id: u64) -> Result<Strin
 
 /// 采集前置校验：配置缺失和找不到 ffmpeg 属于「不必马上重试」。
 fn validate_asr_config(cfg: &AudioSubtitleConfig) -> Result<(), AsrRunError> {
-    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+    if cfg.provider == PROVIDER_LOCAL_SHERPA {
+        if cfg.local_model_dir.trim().is_empty() {
+            return Err(AsrRunError::Skip(
+                "使用本地识别需要填写本地模型目录（local_model_dir）".to_string(),
+            ));
+        }
+    } else if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
         return Err(AsrRunError::Skip(
             "音频转字幕已启用但尚未配置 ASR 接口地址（Base URL）或模型".to_string(),
         ));
@@ -774,6 +781,42 @@ fn validate_asr_config(cfg: &AudioSubtitleConfig) -> Result<(), AsrRunError> {
         )));
     }
     Ok(())
+}
+
+/// 加载（或复用缓存中的）本地 sherpa-onnx 模型。
+async fn load_local_model(
+    rt: &RecorderRuntime,
+    cfg: &AudioSubtitleConfig,
+) -> Result<Arc<local_asr::LocalAsrModel>, AsrRunError> {
+    let configured = cfg.local_model_dir.trim().to_string();
+    if configured.is_empty() {
+        return Err(AsrRunError::Skip(
+            "使用本地识别需要填写本地模型目录（local_model_dir）".to_string(),
+        ));
+    }
+    let path = PathBuf::from(&configured);
+    if !path.is_dir() {
+        return Err(AsrRunError::Skip(format!(
+            "本地识别模型目录不存在：{}",
+            path.display()
+        )));
+    }
+    let key = std::fs::canonicalize(&path).unwrap_or(path);
+    if let Some(model) = locked(&rt.local_models).get(&key).cloned() {
+        return Ok(model);
+    }
+    let load_path = key.clone();
+    let load_configured = configured.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        local_asr::LocalAsrModel::load(&load_path, &load_configured)
+    })
+    .await
+    .map_err(|error| AsrRunError::Skip(format!("加载本地 ASR 模型失败：{error}")))?;
+    let model = Arc::new(
+        loaded.map_err(|error| AsrRunError::Skip(format!("加载本地 ASR 模型失败：{error}")))?,
+    );
+    locked(&rt.local_models).insert(key, Arc::clone(&model));
+    Ok(model)
 }
 
 fn save_pipeline_status(rt: &RecorderRuntime, status: &RoomPipelineStatus) {
@@ -818,6 +861,262 @@ async fn refresh_session_live(session: &Session, live: &LiveRoomInfo) -> LiveRef
     }
 }
 
+/// 本地流式识别任务交给分析侧的事件。
+enum LocalStreamEvent {
+    Segment {
+        start_ms: i64,
+        end_ms: i64,
+        text: String,
+        language: Option<String>,
+    },
+    /// 已喂给识别器的音频时长，用于分钟额度计费与护栏。
+    Progress {
+        fed_ms: i64,
+    },
+    Failed(AsrRunError),
+}
+
+fn segment_event(segment: local_asr::LocalRecognizedSegment) -> LocalStreamEvent {
+    LocalStreamEvent::Segment {
+        start_ms: segment.start_ms,
+        end_ms: segment.end_ms,
+        text: segment.text,
+        language: segment.language,
+    }
+}
+
+fn local_stream_config_changed(rt: &RecorderRuntime, room_id: u64, configured_dir: &str) -> bool {
+    let settings = rt.settings();
+    let Ok(Some(room)) = rt.store.with(|store| store.managed_room(room_id)) else {
+        return true;
+    };
+    let (asr_on, _) = effective_pipeline(&settings, &room);
+    if !asr_on {
+        return true;
+    }
+    let cfg = &settings.pipeline.audio_subtitle;
+    cfg.provider != PROVIDER_LOCAL_SHERPA || cfg.local_model_dir.trim() != configured_dir.trim()
+}
+
+/// 本地流式识别 worker：连续拉取 PCM → OnlineRecognizer → 把定稿片段/进度发给分析侧。
+async fn local_streaming_worker(
+    rt: Weak<RecorderRuntime>,
+    session: Session,
+    live: LiveRoomInfo,
+    model: Arc<local_asr::LocalAsrModel>,
+    configured_dir: String,
+    tx: mpsc::Sender<LocalStreamEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    if let Err(error) =
+        local_streaming_worker_run(&rt, &session, &live, model, &configured_dir, &tx, &stop).await
+    {
+        let _ = tx.send(LocalStreamEvent::Failed(error)).await;
+    }
+}
+
+async fn local_streaming_worker_run(
+    rt: &Weak<RecorderRuntime>,
+    session: &Session,
+    live: &LiveRoomInfo,
+    model: Arc<local_asr::LocalAsrModel>,
+    configured_dir: &str,
+    tx: &mpsc::Sender<LocalStreamEvent>,
+    stop: &AtomicBool,
+) -> Result<(), AsrRunError> {
+    let Some(rt_arc) = rt.upgrade() else {
+        return Ok(());
+    };
+    if rt_arc.is_shutting_down() {
+        return Ok(());
+    }
+    let settings = rt_arc.settings();
+    let cfg = settings.pipeline.audio_subtitle.clone();
+    drop(rt_arc);
+    if cfg.provider != PROVIDER_LOCAL_SHERPA || cfg.local_model_dir.trim() != configured_dir.trim()
+    {
+        return Ok(());
+    }
+    validate_asr_config(&cfg)?;
+
+    let stream_url = fetch_audio_stream_url(session, live.room_id).await?;
+    let request = asr::PcmStreamRequest {
+        stream_url,
+        headers: capture_headers(session, live.room_id),
+        ffmpeg_path: cfg.ffmpeg_path.clone(),
+    };
+    let mut stream = asr::start_pcm_stream(&request)
+        .await
+        .map_err(|error| AsrRunError::Retry(format!("抓取直播音频流失败：{error}")))?;
+    let stream_start_ms = now_ms();
+    let mut recognizer = model
+        .start_stream(stream_start_ms, &cfg.language)
+        .map_err(|error| AsrRunError::Skip(format!("启动本地流式识别失败：{error}")))?;
+    let mut last_config_check = Instant::now();
+    let mut last_progress_ms = 0_i64;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            if let Some(segment) = recognizer.finish() {
+                let _ = tx.try_send(segment_event(segment));
+            }
+            return Ok(());
+        }
+        if last_config_check.elapsed() >= Duration::from_secs(1) {
+            let Some(rt_arc) = rt.upgrade() else {
+                return Ok(());
+            };
+            let changed = rt_arc.is_shutting_down()
+                || local_stream_config_changed(&rt_arc, live.room_id, configured_dir);
+            drop(rt_arc);
+            if changed {
+                if let Some(segment) = recognizer.finish() {
+                    let _ = tx.try_send(segment_event(segment));
+                }
+                return Ok(());
+            }
+            last_config_check = Instant::now();
+        }
+
+        let samples = match stream
+            .read_samples(LOCAL_STREAM_READ_BYTES, LOCAL_STREAM_IDLE_TIMEOUT)
+            .await
+        {
+            Ok(Some(samples)) => samples,
+            Ok(None) => {
+                if let Some(segment) = recognizer.finish() {
+                    let _ = tx.try_send(segment_event(segment));
+                }
+                return Err(AsrRunError::Retry("直播音频流已结束".to_string()));
+            }
+            Err(error) => {
+                return Err(AsrRunError::Retry(format!("抓取直播音频流失败：{error}")));
+            }
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        for segment in recognizer.accept(&samples) {
+            let _ = tx.try_send(segment_event(segment));
+        }
+        let fed_ms = recognizer.audio_ms();
+        if fed_ms >= last_progress_ms.saturating_add(LOCAL_STREAM_PROGRESS_INTERVAL_MS) {
+            last_progress_ms = fed_ms;
+            let _ = tx.try_send(LocalStreamEvent::Progress { fed_ms });
+        }
+    }
+}
+
+/// 本地流式模型的一轮直播会话：真实音频由 worker 连续识别，这里落库、触发 AI 分析。
+async fn run_local_streaming_session(
+    rt: &Arc<RecorderRuntime>,
+    session: &Session,
+    live: &mut LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    model: Arc<local_asr::LocalAsrModel>,
+    cfg: &AudioSubtitleConfig,
+) -> AsrSessionEnd {
+    let max_minutes = cfg.max_asr_minutes_per_session;
+    if status.asr_minutes_used >= max_minutes {
+        return AsrSessionEnd::Failed(AsrRunError::Skip(format!(
+            "本场音频转写已达到上限 {max_minutes} 分钟，本场不再继续转写"
+        )));
+    }
+    let configured_dir = cfg.local_model_dir.trim().to_string();
+    let (tx, mut rx) = mpsc::channel::<LocalStreamEvent>(LOCAL_STREAM_CHANNEL_CAPACITY);
+    let stop = Arc::new(AtomicBool::new(false));
+    let _worker = CaptureWorkerGuard::spawn(local_streaming_worker(
+        Arc::downgrade(rt),
+        session.clone(),
+        live.clone(),
+        model,
+        configured_dir,
+        tx,
+        Arc::clone(&stop),
+    ));
+    status.stage = PipelineStageState::Transcribing;
+    save_pipeline_status(rt, status);
+    let base_minutes = status.asr_minutes_used;
+    let mut live_tick = tokio::time::interval(LOCAL_STREAM_LIVE_REFRESH);
+    live_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    live_tick.tick().await;
+
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(LocalStreamEvent::Segment { start_ms, end_ms, text, language }) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let seg_end = end_ms.max(start_ms.saturating_add(1));
+                    status.chunks_processed = status.chunks_processed.saturating_add(1);
+                    status.last_chunk_at_ms = Some(seg_end);
+                    let mut segment = SubtitleSegment::new(start_ms, seg_end, text);
+                    segment.language = language;
+                    if let Err(error) = enqueue_subtitle_segments(
+                        rt,
+                        live,
+                        status,
+                        start_ms,
+                        seg_end,
+                        &[segment],
+                    ) {
+                        stop.store(true, Ordering::Relaxed);
+                        return AsrSessionEnd::Failed(error);
+                    }
+                    save_pipeline_status(rt, status);
+                    auto_analyze_if_due(rt, live, status).await;
+                    if status.stage == PipelineStageState::Idle {
+                        status.stage = PipelineStageState::Transcribing;
+                    }
+                    save_pipeline_status(rt, status);
+                }
+                Some(LocalStreamEvent::Progress { fed_ms }) => {
+                    let charged = if fed_ms > 0 {
+                        fed_ms as u64 / 60_000
+                    } else {
+                        0
+                    };
+                    let used = base_minutes.saturating_add(charged);
+                    if used > status.asr_minutes_used {
+                        status.asr_minutes_used = used;
+                        save_pipeline_status(rt, status);
+                    }
+                    let max = rt
+                        .settings()
+                        .pipeline
+                        .audio_subtitle
+                        .max_asr_minutes_per_session;
+                    if status.asr_minutes_used >= max {
+                        stop.store(true, Ordering::Relaxed);
+                        return AsrSessionEnd::Failed(AsrRunError::Skip(format!(
+                            "本场音频转写已达到上限 {max} 分钟，本场不再继续转写"
+                        )));
+                    }
+                }
+                Some(LocalStreamEvent::Failed(error)) => {
+                    return AsrSessionEnd::Failed(error);
+                }
+                None => return AsrSessionEnd::Stopped,
+            },
+            _ = live_tick.tick() => {
+                match refresh_session_live(session, live).await {
+                    LiveRefresh::Updated(updated) => *live = updated,
+                    LiveRefresh::Offline => {
+                        stop.store(true, Ordering::Relaxed);
+                        return AsrSessionEnd::Offline;
+                    }
+                    LiveRefresh::NewSession => {
+                        stop.store(true, Ordering::Relaxed);
+                        return AsrSessionEnd::NewSession;
+                    }
+                    LiveRefresh::Transient => {}
+                }
+            }
+        }
+    }
+}
+
 /// 一个直播会话的采集/转写任务：采集在独立任务里持续运行，这里串行消费队列。
 ///
 /// 队列让「ASR 转写/等待返回」和「AI 分析」不再阻塞采集：采集任务照常按分片
@@ -829,6 +1128,24 @@ async fn run_asr_session(
     status: &mut RoomPipelineStatus,
     state_dir: &Path,
 ) -> AsrSessionEnd {
+    let settings = rt.settings();
+    let cfg = settings.pipeline.audio_subtitle.clone();
+    if let Err(error) = validate_asr_config(&cfg) {
+        return AsrSessionEnd::Failed(error);
+    }
+    // 本地流式模型走连续 PCM 路径；本地离线模型与云端一样按分片识别。
+    let local_model = if cfg.provider == PROVIDER_LOCAL_SHERPA {
+        match load_local_model(rt, &cfg).await {
+            Ok(model) if model.is_streaming() => {
+                return run_local_streaming_session(rt, session, live, status, model, &cfg).await;
+            }
+            Ok(model) => Some(model),
+            Err(error) => return AsrSessionEnd::Failed(error),
+        }
+    } else {
+        None
+    };
+
     let queue = CaptureQueue::new(AUDIO_CHUNK_QUEUE_CAPACITY);
     let source = LiveCapture {
         rt: Arc::downgrade(rt),
@@ -843,7 +1160,9 @@ async fn run_asr_session(
     loop {
         match queue.recv().await {
             Some(CaptureEvent::Chunk(job)) => {
-                if let Err(error) = transcribe_chunk(rt, live, status, job).await {
+                if let Err(error) =
+                    transcribe_chunk(rt, live, status, job, local_model.as_ref()).await
+                {
                     worker.abort();
                     queue.close();
                     return AsrSessionEnd::Failed(error);
@@ -853,7 +1172,7 @@ async fn run_asr_session(
                     LiveRefresh::Offline => {
                         worker.abort();
                         queue.close();
-                        drain_queued_chunks(rt, live, status, &queue).await;
+                        drain_queued_chunks(rt, live, status, &queue, local_model.as_ref()).await;
                         return AsrSessionEnd::Offline;
                     }
                     LiveRefresh::NewSession => {
@@ -889,10 +1208,14 @@ async fn drain_queued_chunks(
     live: &LiveRoomInfo,
     status: &mut RoomPipelineStatus,
     queue: &CaptureQueue,
+    local_model: Option<&Arc<local_asr::LocalAsrModel>>,
 ) {
     while let Some(event) = queue.recv().await {
         if let CaptureEvent::Chunk(job) = event {
-            if transcribe_chunk(rt, live, status, job).await.is_err() {
+            if transcribe_chunk(rt, live, status, job, local_model)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -983,6 +1306,7 @@ async fn transcribe_chunk(
     live: &LiveRoomInfo,
     status: &mut RoomPipelineStatus,
     job: CapturedChunk,
+    local_model: Option<&Arc<local_asr::LocalAsrModel>>,
 ) -> Result<(), AsrRunError> {
     let settings = rt.settings();
     let cfg = settings.pipeline.audio_subtitle.clone();
@@ -1012,23 +1336,54 @@ async fn transcribe_chunk(
     status.stage = PipelineStageState::Transcribing;
     save_pipeline_status(rt, status);
 
-    let audio_bytes = match temp.read() {
-        Ok(bytes) => bytes,
-        Err(error) => return Err(AsrRunError::Retry(format!("读取音频分片失败：{error}"))),
-    };
-    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
-    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
-        .map_err(|error| AsrRunError::Skip(format!("ASR 接口配置无效：{error}")))?;
-    let transcription = client
-        .transcribe(
-            audio_bytes,
-            asr::AUDIO_FILENAME,
-            &cfg.language,
-            chunk_start_ms,
-            chunk_end_ms,
-        )
+    let transcription = if cfg.provider == PROVIDER_LOCAL_SHERPA {
+        let Some(model) = local_model else {
+            return Err(AsrRunError::Retry(
+                "本地识别模型尚未加载，重新开始音频会话".to_string(),
+            ));
+        };
+        if cfg.local_model_dir.trim() != model.configured_dir.trim() {
+            return Err(AsrRunError::Retry(
+                "本地识别模型配置已变更，重新开始音频会话".to_string(),
+            ));
+        }
+        let ffmpeg_path = cfg.ffmpeg_path.clone();
+        let path = temp.path().to_path_buf();
+        let samples = tokio::task::spawn_blocking(move || {
+            asr::decode_audio_file_to_mono16k(&ffmpeg_path, &path)
+        })
         .await
-        .map_err(|error| AsrRunError::Retry(format!("音频转写失败：{error}")))?;
+        .map_err(|error| AsrRunError::Retry(format!("解码音频分片失败：{error}")))?
+        .map_err(|error| AsrRunError::Retry(format!("解码音频分片失败：{error}")))?;
+        let model = Arc::clone(model);
+        let language = cfg.language.clone();
+        tokio::task::spawn_blocking(move || {
+            model.transcribe_chunk(&samples, chunk_start_ms, chunk_end_ms, &language)
+        })
+        .await
+        .map_err(|error| AsrRunError::Retry(format!("本地音频转写失败：{error}")))?
+        .map_err(|error| AsrRunError::Retry(format!("本地音频转写失败：{error}")))?
+    } else {
+        let audio_bytes = match temp.read() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(AsrRunError::Retry(format!("读取音频分片失败：{error}")));
+            }
+        };
+        let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
+        let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
+            .map_err(|error| AsrRunError::Skip(format!("ASR 接口配置无效：{error}")))?;
+        client
+            .transcribe(
+                audio_bytes,
+                asr::AUDIO_FILENAME,
+                &cfg.language,
+                chunk_start_ms,
+                chunk_end_ms,
+            )
+            .await
+            .map_err(|error| AsrRunError::Retry(format!("音频转写失败：{error}")))?
+    };
 
     // 记录本场转写时长（分钟向上取整）。
     let minutes = (audio.duration_ms.max(1) as u64).div_ceil(60_000);
@@ -1254,6 +1609,7 @@ pub struct AudioSubtitleView {
     pub base_url: String,
     pub api_key_configured: bool,
     pub model: String,
+    pub local_model_dir: String,
     pub language: String,
     pub chunk_secs: u64,
     pub skip_silence: bool,
@@ -1293,6 +1649,7 @@ impl From<&RuntimeSettings> for SettingsView {
                     base_url: audio.base_url.clone(),
                     api_key_configured: audio.api_key.is_set(),
                     model: audio.model.clone(),
+                    local_model_dir: audio.local_model_dir.clone(),
                     language: audio.language.clone(),
                     chunk_secs: audio.chunk_secs,
                     skip_silence: audio.skip_silence,
@@ -1362,6 +1719,8 @@ pub struct AudioSubtitlePatch {
     pub clear_api_key: bool,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub local_model_dir: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -1539,6 +1898,8 @@ pub struct PipelineAsrTestRequest {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub local_model_dir: Option<String>,
     #[serde(default)]
     pub ffmpeg_path: Option<String>,
 }
@@ -1720,6 +2081,8 @@ pub struct RecorderRuntime {
     room_anchor: Mutex<HashMap<u64, i64>>,
     /// 每个房间的 Stage 2 流水线后台任务。
     pipeline_tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
+    /// 本地 sherpa-onnx 模型缓存：同一模型目录加载一次，供多个房间共享。
+    local_models: Mutex<HashMap<PathBuf, Arc<local_asr::LocalAsrModel>>>,
     /// 串行化手动「立即解析」，避免连点重复计费。
     analyze_gate: tokio::sync::Mutex<()>,
     /// 自动更新管理器：检查、下载、校验与安装更新。
@@ -1743,6 +2106,16 @@ const PIPELINE_SUBTITLE_WINDOW_MS: i64 = 15 * 60_000;
 /// 最旧的分片而不是阻塞采集——直播音频是实时的，卡住采集会把后续所有音频
 /// 都漏掉。
 const AUDIO_CHUNK_QUEUE_CAPACITY: usize = 4;
+/// 本地流式识别：采集/识别任务到字幕落库任务之间最多缓存的事件数。
+const LOCAL_STREAM_CHANNEL_CAPACITY: usize = 128;
+/// 本地流式识别每次从 ffmpeg 管道读取的字节数（f32le，约 64ms 音频）。
+const LOCAL_STREAM_READ_BYTES: usize = 4096;
+/// 连续 PCM 流超过这么久没有任何数据，判定为流卡住。
+const LOCAL_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 流式识别期间刷新直播间元信息/检测下播的间隔。
+const LOCAL_STREAM_LIVE_REFRESH: Duration = Duration::from_secs(30);
+/// 流式识别向分析侧上报已处理音频时长的间隔（毫秒）。
+const LOCAL_STREAM_PROGRESS_INTERVAL_MS: i64 = 5_000;
 
 /// 拿锁。临界区里的数据结构在任何退出路径上都保持完整，所以中毒后直接继续用：
 /// 一次 panic 不应该让整个控制台从此打不开。
@@ -1803,6 +2176,7 @@ impl RecorderRuntime {
             room_subtitles: Mutex::new(HashMap::new()),
             room_anchor: Mutex::new(HashMap::new()),
             pipeline_tasks: Mutex::new(HashMap::new()),
+            local_models: Mutex::new(HashMap::new()),
             analyze_gate: tokio::sync::Mutex::new(()),
             updates,
             update_checker_enabled,
@@ -3375,6 +3749,9 @@ impl RecorderRuntime {
                 if let Some(value) = &audio.model {
                     config.model = value.trim().to_string();
                 }
+                if let Some(value) = &audio.local_model_dir {
+                    config.local_model_dir = value.trim().to_string();
+                }
                 if let Some(value) = &audio.language {
                     config.language = value.trim().to_string();
                 }
@@ -3442,6 +3819,13 @@ impl RecorderRuntime {
                 *locked(&self.hub) = HubHealth::default();
             }
             inner.plan.set_capacity(settings.account_capacity);
+        }
+        // 本地模型目录或识别提供方变了：丢弃已加载的模型缓存，后续会话按新配置重载。
+        if before.pipeline.audio_subtitle.provider != settings.pipeline.audio_subtitle.provider
+            || before.pipeline.audio_subtitle.local_model_dir
+                != settings.pipeline.audio_subtitle.local_model_dir
+        {
+            locked(&self.local_models).clear();
         }
         // 上传循环与同步循环 watch 着这个通道，收到就重载配置。
         let _ = self.settings_tx.send(settings.clone());
@@ -3594,15 +3978,21 @@ impl RecorderRuntime {
         }
     }
 
-    /// 测试 ASR 接口连通性。请求里的非空字段覆盖已保存配置，方便先测再存。
+    /// 测试 ASR 接口/本地模型是否可用。请求里的非空字段覆盖已保存配置，方便先测再存。
     pub async fn test_asr_endpoint(&self, request: PipelineAsrTestRequest) -> PipelineTestOutcome {
         let saved = self.settings().pipeline.audio_subtitle;
+        let provider = non_empty(&request.provider)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.provider.clone());
         let base_url = non_empty(&request.base_url)
             .map(str::to_string)
             .unwrap_or_else(|| saved.base_url.trim().to_string());
         let model = non_empty(&request.model)
             .map(str::to_string)
             .unwrap_or_else(|| saved.model.trim().to_string());
+        let local_model_dir = non_empty(&request.local_model_dir)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.local_model_dir.trim().to_string());
         let api_key = match non_empty(&request.api_key) {
             Some(key) => Secret::from_raw(key),
             None => saved.api_key.clone(),
@@ -3610,6 +4000,62 @@ impl RecorderRuntime {
         let ffmpeg_path = non_empty(&request.ffmpeg_path)
             .map(str::to_string)
             .unwrap_or_else(|| saved.ffmpeg_path.trim().to_string());
+        let ffmpeg_probe = ffmpeg_path.clone();
+        let ffmpeg_check = tokio::task::spawn_blocking(move || detect_ffmpeg(&ffmpeg_probe)).await;
+        let ffmpeg_ok = ffmpeg_check.unwrap_or(false);
+
+        if provider == PROVIDER_LOCAL_SHERPA {
+            if local_model_dir.is_empty() {
+                return PipelineTestOutcome {
+                    ok: false,
+                    message: "尚未填写本地模型目录（local_model_dir）".to_string(),
+                    latency_ms: 0,
+                };
+            }
+            let mut cfg = saved.clone();
+            cfg.provider = PROVIDER_LOCAL_SHERPA.to_string();
+            cfg.local_model_dir = local_model_dir.clone();
+            cfg.ffmpeg_path = ffmpeg_path.clone();
+            let started = Instant::now();
+            let result = load_local_model(self, &cfg).await;
+            let latency_ms = started.elapsed().as_millis() as u64;
+            return match result {
+                Ok(local) => {
+                    if !ffmpeg_ok {
+                        PipelineTestOutcome {
+                            ok: false,
+                            message: format!(
+                                "本地 ASR 模型可用（{}），但未找到可用的 ffmpeg（{ffmpeg_path}）：安装 ffmpeg 或在设置中填写 ffmpeg_path 后才能抓音频转写",
+                                local.kind.as_str()
+                            ),
+                            latency_ms,
+                        }
+                    } else {
+                        let mode = if local.is_streaming() {
+                            "流式"
+                        } else {
+                            "离线"
+                        };
+                        PipelineTestOutcome {
+                            ok: true,
+                            message: format!(
+                                "本地 ASR 模型加载成功（{} · {mode}，目录 {local_model_dir}）",
+                                local.kind.as_str()
+                            ),
+                            latency_ms,
+                        }
+                    }
+                }
+                Err(AsrRunError::Skip(message)) | Err(AsrRunError::Retry(message)) => {
+                    PipelineTestOutcome {
+                        ok: false,
+                        message,
+                        latency_ms,
+                    }
+                }
+            };
+        }
+
         if base_url.is_empty() {
             return PipelineTestOutcome {
                 ok: false,
@@ -3636,9 +4082,6 @@ impl RecorderRuntime {
                 };
             }
         };
-        let ffmpeg_probe = ffmpeg_path.clone();
-        let ffmpeg_check = tokio::task::spawn_blocking(move || detect_ffmpeg(&ffmpeg_probe)).await;
-        let ffmpeg_ok = ffmpeg_check.unwrap_or(false);
         let started = Instant::now();
         let probe = client.probe_asr_endpoint().await;
         let latency_ms = started.elapsed().as_millis() as u64;
@@ -5535,5 +5978,68 @@ mod tests {
         queue.close();
     }
 
+    #[test]
+    fn local_asr_validation_does_not_require_remote_endpoint_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let ffmpeg = dir.path().join(ffmpeg_name);
+        fs::write(&ffmpeg, b"fake").unwrap();
+        let mut cfg = AudioSubtitleConfig {
+            enabled: true,
+            provider: PROVIDER_LOCAL_SHERPA.to_string(),
+            base_url: String::new(),
+            model: String::new(),
+            local_model_dir: "D:/models/sherpa-onnx-zh".to_string(),
+            ffmpeg_path: ffmpeg.to_string_lossy().to_string(),
+            ..AudioSubtitleConfig::default()
+        };
+        assert!(validate_asr_config(&cfg).is_ok());
 
+        cfg.local_model_dir.clear();
+        match validate_asr_config(&cfg).unwrap_err() {
+            AsrRunError::Skip(message) => assert!(message.contains("local_model_dir")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        cfg.local_model_dir = "D:/models/sherpa-onnx-zh".to_string();
+        cfg.ffmpeg_path = dir
+            .path()
+            .join("missing-ffmpeg")
+            .to_string_lossy()
+            .to_string();
+        match validate_asr_config(&cfg).unwrap_err() {
+            AsrRunError::Skip(message) => assert!(message.contains("ffmpeg")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_accept_local_model_provider_and_expose_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = start(dir.path(), RuntimeOptions::default()).await;
+        runtime
+            .update_settings(settings_patch(json!({
+                "pipeline": {
+                    "audio_subtitle": {
+                        "enabled": true,
+                        "provider": "local_sherpa",
+                        "base_url": "",
+                        "model": "",
+                        "local_model_dir": "  D:/models/sherpa-onnx-zh  "
+                    }
+                }
+            })))
+            .await
+            .unwrap();
+        let view = runtime.settings_view();
+        assert_eq!(view.pipeline.audio_subtitle.provider, "local_sherpa");
+        assert_eq!(
+            view.pipeline.audio_subtitle.local_model_dir,
+            "D:/models/sherpa-onnx-zh"
+        );
+    }
 }

@@ -38,6 +38,8 @@ use serde_json::Value;
 pub const PROVIDER_OPENAI_COMPATIBLE: &str = "openai_compatible";
 /// 本机部署的 whisper 服务（同样暴露 OpenAI 兼容接口）。
 pub const PROVIDER_LOCAL_WHISPER: &str = "local_whisper";
+/// 进程内嵌的本地 sherpa-onnx 模型（DeskRadio 同款模型目录）。
+pub const PROVIDER_LOCAL_SHERPA: &str = "local_sherpa";
 
 /// 分片时长的合法区间（秒）。
 const CHUNK_SECS_RANGE: (u64, u64) = (10, 600);
@@ -131,13 +133,15 @@ pub fn mask_secret(value: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSubtitleConfig {
     pub enabled: bool,
-    /// [`PROVIDER_OPENAI_COMPATIBLE`] 或 [`PROVIDER_LOCAL_WHISPER`]。
+    /// [`PROVIDER_OPENAI_COMPATIBLE`]、[`PROVIDER_LOCAL_WHISPER`] 或 [`PROVIDER_LOCAL_SHERPA`]。
     pub provider: String,
     /// OpenAI 兼容接口的基地址，例如 `https://api.openai.com/v1`。
     pub base_url: String,
     /// 存在本地数据库里，API 只返回 `api_key_configured`。
     pub api_key: Secret,
     pub model: String,
+    /// 本地 sherpa-onnx 模型目录（provider = local_sherpa 时使用）。
+    pub local_model_dir: String,
     /// 音频语言提示，例如 `zh`。
     pub language: String,
     /// 送转写的分片时长（秒）。
@@ -158,6 +162,7 @@ impl Default for AudioSubtitleConfig {
             base_url: String::new(),
             api_key: Secret::default(),
             model: "whisper-1".to_string(),
+            local_model_dir: String::new(),
             language: "zh".to_string(),
             chunk_secs: 60,
             skip_silence: true,
@@ -222,10 +227,10 @@ impl AudioSubtitleConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(
             self.provider.as_str(),
-            PROVIDER_OPENAI_COMPATIBLE | PROVIDER_LOCAL_WHISPER
+            PROVIDER_OPENAI_COMPATIBLE | PROVIDER_LOCAL_WHISPER | PROVIDER_LOCAL_SHERPA
         ) {
             return Err(format!(
-                "provider 只能是 {PROVIDER_OPENAI_COMPATIBLE} 或 {PROVIDER_LOCAL_WHISPER}"
+                "provider 只能是 {PROVIDER_OPENAI_COMPATIBLE}、{PROVIDER_LOCAL_WHISPER} 或 {PROVIDER_LOCAL_SHERPA}"
             ));
         }
         if !in_range(self.chunk_secs, CHUNK_SECS_RANGE) {
@@ -245,10 +250,16 @@ impl AudioSubtitleConfig {
             return Err("language 不能为空，且不能超过 16 个字符".to_string());
         }
         if self.enabled {
-            if self.model.trim().is_empty() {
-                return Err("启用音频转字幕需要填写 model".to_string());
+            if self.provider == PROVIDER_LOCAL_SHERPA {
+                if self.local_model_dir.trim().is_empty() {
+                    return Err("使用本地识别需要填写本地模型目录（local_model_dir）".to_string());
+                }
+            } else {
+                if self.model.trim().is_empty() {
+                    return Err("启用音频转字幕需要填写 model".to_string());
+                }
+                check_base_url("audio_subtitle.base_url", &self.base_url)?;
             }
-            check_base_url("audio_subtitle.base_url", &self.base_url)?;
         }
         Ok(())
     }
@@ -371,6 +382,8 @@ pub struct StoredAudioSubtitle {
     pub api_key: Option<String>,
     #[serde(default = "default_asr_model")]
     pub model: String,
+    #[serde(default)]
+    pub local_model_dir: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_chunk_secs")]
@@ -441,6 +454,7 @@ impl From<AudioSubtitleConfig> for StoredAudioSubtitle {
             base_url: config.base_url,
             api_key: config.api_key.expose().map(str::to_string),
             model: config.model,
+            local_model_dir: config.local_model_dir,
             language: config.language,
             chunk_secs: config.chunk_secs,
             skip_silence: config.skip_silence,
@@ -458,6 +472,7 @@ impl From<StoredAudioSubtitle> for AudioSubtitleConfig {
             base_url: stored.base_url,
             api_key: Secret::new(stored.api_key),
             model: stored.model,
+            local_model_dir: stored.local_model_dir,
             language: stored.language,
             chunk_secs: stored.chunk_secs,
             skip_silence: stored.skip_silence,
@@ -1136,6 +1151,7 @@ mod tests {
         assert!(!audio.enabled);
         assert_eq!(audio.provider, "openai_compatible");
         assert_eq!(audio.model, "whisper-1");
+        assert_eq!(audio.local_model_dir, "");
         assert_eq!(audio.language, "zh");
         assert_eq!(audio.chunk_secs, 60);
         assert!(audio.skip_silence);
@@ -1157,6 +1173,7 @@ mod tests {
                 enabled: true,
                 base_url: "http://127.0.0.1:9000/v1".into(),
                 api_key: Secret::from_raw("sk-local"),
+                local_model_dir: "D:/models/sherpa-onnx".into(),
                 ..AudioSubtitleConfig::default()
             },
             ai_analysis: AiAnalysisConfig {
@@ -1186,6 +1203,7 @@ mod tests {
         assert_eq!(pipeline.audio_subtitle.model, "whisper-1");
         assert_eq!(pipeline.audio_subtitle.chunk_secs, 60);
         assert!(pipeline.audio_subtitle.skip_silence);
+        assert_eq!(pipeline.audio_subtitle.local_model_dir, "");
         assert_eq!(pipeline.ai_analysis.max_chat_tokens_per_session, 300_000);
         // 显式写下的 false 必须保留，不能被默认值顶掉。
         let explicit: StoredPipeline =
@@ -1238,6 +1256,16 @@ mod tests {
         pipeline.audio_subtitle.base_url = "ftp://example.com".into();
         assert!(pipeline.validate().unwrap_err().contains("base_url"));
         pipeline.audio_subtitle.base_url = "http://127.0.0.1:9000/v1".into();
+        assert!(pipeline.validate().is_ok());
+
+        // 本地模型不要求 Base URL / model，但必须填写模型目录。
+        let mut pipeline = PipelineConfig::default();
+        pipeline.audio_subtitle.enabled = true;
+        pipeline.audio_subtitle.provider = PROVIDER_LOCAL_SHERPA.into();
+        assert!(pipeline.validate().unwrap_err().contains("local_model_dir"));
+        pipeline.audio_subtitle.local_model_dir = "D:/models/stt/zh".into();
+        pipeline.audio_subtitle.base_url.clear();
+        pipeline.audio_subtitle.model.clear();
         assert!(pipeline.validate().is_ok());
 
         let mut pipeline = PipelineConfig::default();
