@@ -22,10 +22,11 @@
 //!   每次对账时从这两处推出来，所以永远不会和真实状态对不上。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, OnceLock, Weak,
@@ -39,7 +40,7 @@ use danmaku_kit::bili::credential::BiliCredential;
 use danmaku_kit::bili::login::QrPollResult;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
     task::JoinHandle,
     time::MissedTickBehavior,
 };
@@ -55,8 +56,8 @@ use crate::{
         HubTestResult, RoomsResponse,
     },
     pipeline::{
-        detect_ffmpeg, DanmakuContextItem, PipelineStageState, RoomPipelineStatus, Secret,
-        SubtitleBatch, SubtitleSegment,
+        detect_ffmpeg, AudioSubtitleConfig, DanmakuContextItem, PipelineStageState,
+        RoomPipelineStatus, Secret, SubtitleBatch, SubtitleSegment,
     },
     scheduler::{self, Health, Scheduler},
     store::{
@@ -372,7 +373,7 @@ async fn pipeline_room_loop(
         }
 
         // 探测是否在播：未开播就等下一轮。
-        let live =
+        let mut live =
             match tokio::time::timeout(Duration::from_secs(10), fetch_live_room(&session, room_id))
                 .await
             {
@@ -432,24 +433,28 @@ async fn pipeline_room_loop(
         last_live = Some(live.clone());
 
         if asr_on {
-            match run_asr_chunk(&rt, &session, &live, &mut status, &state_dir).await {
-                Ok(()) => {}
-                Err(AsrRunError::Skip(message)) => {
+            let session_end =
+                run_asr_session(&rt, &session, &mut live, &mut status, &state_dir).await;
+            last_live = Some(live.clone());
+            match session_end {
+                AsrSessionEnd::Stopped => {}
+                AsrSessionEnd::Offline | AsrSessionEnd::NewSession => {
+                    save_pipeline_status(&rt, &status);
+                    drop(rt);
+                    continue;
+                }
+                AsrSessionEnd::Failed(AsrRunError::Skip(message)) => {
                     status.stage = PipelineStageState::Error;
                     status.last_error = Some(message);
-                    let _ = rt
-                        .store
-                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    save_pipeline_status(&rt, &status);
                     drop(rt);
                     tokio::time::sleep(PIPELINE_SKIP_DELAY).await;
                     continue;
                 }
-                Err(AsrRunError::Retry(message)) => {
+                AsrSessionEnd::Failed(AsrRunError::Retry(message)) => {
                     status.stage = PipelineStageState::Error;
                     status.last_error = Some(message);
-                    let _ = rt
-                        .store
-                        .with(|store| store.save_pipeline_status(&room_key, &status));
+                    save_pipeline_status(&rt, &status);
                     drop(rt);
                     tokio::time::sleep(PIPELINE_IDLE_POLL).await;
                     continue;
@@ -461,38 +466,7 @@ async fn pipeline_room_loop(
         // 1) 距上次分析已满 `analysis_interval_secs` 秒；
         // 2) 自上次分析后累计的新弹幕达到 `analysis_min_danmaku` 条（0 表示关闭）。
         // 字幕仍按音频分片实时转写入队，不逐片调用对话模型。
-        if ai_on {
-            let cfg = &settings.pipeline.ai_analysis;
-            let interval_ms = (cfg.analysis_interval_secs as i64).saturating_mul(1_000);
-            let now = now_ms();
-            let since_ms = status
-                .last_analysis_at_ms
-                .unwrap_or(live.live_start_ms)
-                .max(live.live_start_ms);
-            let due_by_time = ai_analysis_due(&status, live.live_start_ms, now, interval_ms);
-            let new_danmaku = if cfg.analysis_min_danmaku > 0 {
-                let buffer = rt.danmaku_buffer(live.room_id);
-                let guard = buffer
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.count_window(since_ms.saturating_add(1), now.saturating_add(1))
-            } else {
-                0
-            };
-            let due_by_count = ai_analysis_by_count(new_danmaku, cfg.analysis_min_danmaku);
-            if due_by_time || due_by_count {
-                match run_ai_analysis(&rt, &live, &mut status).await {
-                    Ok(()) | Err(AiRunError::NoContent) => {
-                        status.stage = PipelineStageState::Idle;
-                        status.last_error = None;
-                    }
-                    Err(AiRunError::Skip(message)) => {
-                        status.stage = PipelineStageState::Error;
-                        status.last_error = Some(message);
-                    }
-                }
-            }
-        }
+        auto_analyze_if_due(&rt, &live, &mut status).await;
         let _ = rt
             .store
             .with(|store| store.save_pipeline_status(&room_key, &status));
@@ -506,6 +480,7 @@ async fn pipeline_room_loop(
 }
 
 /// 抓音频并转写一轮时的失败分类。
+#[derive(Debug)]
 enum AsrRunError {
     /// 配置不齐、额度耗尽、找不到 ffmpeg 等：不必马上重试。
     Skip(String),
@@ -513,40 +488,262 @@ enum AsrRunError {
     Retry(String),
 }
 
-/// 抓取一段直播音频 → 静音判断 → ASR 转写 → 字幕批次入队。
+/// 已经抓好的音频分片，连同采集时刻一起交给分析侧。
 ///
-/// 字幕按音频分片实时入队；AI 解析由 [`pipeline_room_loop`] 按配置间隔另行触发。
-async fn run_asr_chunk(
-    rt: &RecorderRuntime,
-    session: &Session,
-    live: &LiveRoomInfo,
-    status: &mut RoomPipelineStatus,
-    state_dir: &Path,
-) -> Result<(), AsrRunError> {
-    let settings = rt.settings();
-    let cfg = settings.pipeline.audio_subtitle.clone();
-    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
-        return Err(AsrRunError::Skip(
-            "音频转字幕已启用但尚未配置 ASR 接口地址（Base URL）或模型".to_string(),
-        ));
+/// `start_ms` / `end_ms` 在采集侧、ffmpeg 启动前就定好，排队和转写耗时都不会
+/// 改变它们，所以字幕时间轴与采集时的真实时间对齐。
+struct CapturedChunk {
+    /// 临时文件所有权：分片被转写或被丢弃时析构删除文件。
+    temp: TempAudioFile,
+    audio: asr::CapturedAudioChunk,
+    start_ms: i64,
+    end_ms: i64,
+}
+
+impl CapturedChunk {
+    fn new(temp: TempAudioFile, audio: asr::CapturedAudioChunk, start_ms: i64) -> Self {
+        let end_ms = start_ms.saturating_add(audio.duration_ms);
+        Self {
+            temp,
+            audio,
+            start_ms,
+            end_ms,
+        }
     }
-    if status.asr_minutes_used >= cfg.max_asr_minutes_per_session {
-        return Err(AsrRunError::Skip(format!(
-            "本场音频转写已达到上限 {} 分钟，本场不再继续转写",
-            cfg.max_asr_minutes_per_session
-        )));
-    }
-    if !detect_ffmpeg(&cfg.ffmpeg_path) {
-        return Err(AsrRunError::Skip(format!(
-            "找不到可用的 ffmpeg（{}）：安装 ffmpeg 或在设置中填写 ffmpeg_path",
-            cfg.ffmpeg_path
-        )));
+}
+
+/// 采集侧交给分析侧的消息。
+enum CaptureEvent {
+    Chunk(CapturedChunk),
+    Failed(AsrRunError),
+}
+
+struct CaptureQueueState {
+    events: VecDeque<CaptureEvent>,
+    closed: bool,
+    dropped_chunks: u64,
+}
+
+/// 采集与分析之间的有界分片队列。
+///
+/// 采集侧 `push_chunk` 是同步且非阻塞的；分析侧（ASR/AI）再慢也不会让采集
+/// 停下来。队列里分片数达到容量时丢掉最旧的一个，保留最新音频。
+struct CaptureQueue {
+    capacity: usize,
+    state: Mutex<CaptureQueueState>,
+    notify: Notify,
+}
+
+impl CaptureQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity: capacity.max(1),
+            state: Mutex::new(CaptureQueueState {
+                events: VecDeque::new(),
+                closed: false,
+                dropped_chunks: 0,
+            }),
+            notify: Notify::new(),
+        })
     }
 
-    // 优先要纯音频流（FLV 内只有 AAC），拿不到再退回完整流。
-    let stream_info = match session.api.get_room_play_info(live.room_id, true).await {
+    fn lock(&self) -> MutexGuard<'_, CaptureQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 非阻塞入队。队列满时丢弃最旧分片并腾位置给新分片。
+    ///
+    /// 返回是否丢弃了一个旧分片（临时文件在锁外析构删除）。
+    fn push_chunk(&self, chunk: CapturedChunk) -> bool {
+        let dropped_event = {
+            let mut state = self.lock();
+            if state.closed {
+                return false;
+            }
+            let chunk_count = state
+                .events
+                .iter()
+                .filter(|event| matches!(event, CaptureEvent::Chunk(_)))
+                .count();
+            let dropped_event = if chunk_count >= self.capacity {
+                state
+                    .events
+                    .iter()
+                    .position(|event| matches!(event, CaptureEvent::Chunk(_)))
+                    .map(|index| state.events.remove(index))
+            } else {
+                None
+            };
+            if dropped_event.is_some() {
+                state.dropped_chunks = state.dropped_chunks.saturating_add(1);
+            }
+            state.events.push_back(CaptureEvent::Chunk(chunk));
+            dropped_event
+        };
+        let dropped = dropped_event.is_some();
+        // 锁外析构被丢弃的分片，让它的临时文件被删掉。
+        drop(dropped_event);
+        self.notify.notify_one();
+        dropped
+    }
+
+    /// 记录采集侧的终止错误，并关闭队列（已入队的分片仍会先被消费）。
+    fn push_failed(&self, error: AsrRunError) {
+        {
+            let mut state = self.lock();
+            if !state.closed {
+                state.events.push_back(CaptureEvent::Failed(error));
+                state.closed = true;
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    fn dropped_chunks(&self) -> u64 {
+        self.lock().dropped_chunks
+    }
+
+    /// 取下一个事件；队列关闭且消费完后返回 `None`。
+    async fn recv(&self) -> Option<CaptureEvent> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self.lock();
+                if let Some(event) = state.events.pop_front() {
+                    return Some(event);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+/// 采集任务结束（正常、出错或被 abort）时关闭队列，唤醒可能还在等待的分析侧。
+struct CaptureQueueCloser(Arc<CaptureQueue>);
+
+impl Drop for CaptureQueueCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// 独立的音频采集源：生产实现是 B 站直播流 + ffmpeg，测试里可替换成假实现。
+trait CaptureSource: Send {
+    fn next_chunk(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CapturedChunk>, AsrRunError>> + Send + '_>>;
+}
+
+/// 持续采集循环：把分片推入队列，不等待分析侧消费。
+///
+/// 采集与分析耗时完全解耦：分析侧在等 ASR 返回或跑 AI 分析时，这里仍会按
+/// `chunk_secs` 接着抓下一段音频。
+async fn capture_worker_loop<S: CaptureSource>(mut source: S, queue: Arc<CaptureQueue>) {
+    let _closer = CaptureQueueCloser(Arc::clone(&queue));
+    loop {
+        match source.next_chunk().await {
+            Ok(Some(chunk)) => {
+                let dropped = queue.push_chunk(chunk);
+                if dropped {
+                    warn!(
+                        "音频分析积压超过 {} 个分片，已丢弃最旧分片并继续采集",
+                        queue.capacity
+                    );
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                queue.push_failed(error);
+                return;
+            }
+        }
+    }
+}
+
+/// 从直播流里抓一段音频的生产实现。
+struct LiveCapture {
+    rt: Weak<RecorderRuntime>,
+    session: Session,
+    live: LiveRoomInfo,
+    state_dir: PathBuf,
+}
+
+impl CaptureSource for LiveCapture {
+    fn next_chunk(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<CapturedChunk>, AsrRunError>> + Send + '_>> {
+        Box::pin(self.capture_next_chunk())
+    }
+}
+
+impl LiveCapture {
+    async fn capture_next_chunk(&mut self) -> Result<Option<CapturedChunk>, AsrRunError> {
+        let Some(rt) = self.rt.upgrade() else {
+            return Ok(None);
+        };
+        if rt.is_shutting_down() {
+            return Ok(None);
+        }
+        let settings = rt.settings();
+        let Ok(Some(room)) = rt.store.with(|store| store.managed_room(self.live.room_id)) else {
+            return Ok(None);
+        };
+        let (asr_on, _) = effective_pipeline(&settings, &room);
+        if !asr_on {
+            return Ok(None);
+        }
+        let cfg = settings.pipeline.audio_subtitle.clone();
+        validate_asr_config(&cfg)?;
+
+        let stream_url = fetch_audio_stream_url(&self.session, self.live.room_id).await?;
+
+        let temp = TempAudioFile::new(self.state_dir.join("audio-tmp"), "mp3");
+        let chunk_start_ms = now_ms();
+        let request = AudioCaptureRequest {
+            stream_url,
+            headers: capture_headers(&self.session, self.live.room_id),
+            ffmpeg_path: cfg.ffmpeg_path.clone(),
+            chunk_secs: cfg.chunk_secs,
+            skip_silence: cfg.skip_silence,
+            output_path: temp.path().to_path_buf(),
+        };
+        let captured = asr::capture_audio_chunk(&request)
+            .await
+            .map_err(|error| AsrRunError::Retry(format!("抓取直播音频失败：{error}")))?;
+        Ok(Some(CapturedChunk::new(temp, captured, chunk_start_ms)))
+    }
+}
+
+fn capture_headers(session: &Session, room_id: u64) -> std::collections::BTreeMap<String, String> {
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("User-Agent".to_string(), bilibili::USER_AGENT.to_string());
+    headers.insert(
+        "Referer".to_string(),
+        format!("https://live.bilibili.com/{room_id}"),
+    );
+    let cookie = session.credential.cookie_header();
+    if !cookie.trim().is_empty() {
+        headers.insert("Cookie".to_string(), cookie);
+    }
+    headers
+}
+
+/// 取当前直播音频流地址：优先要纯音频流（FLV 内只有 AAC），拿不到再退回完整流。
+async fn fetch_audio_stream_url(session: &Session, room_id: u64) -> Result<String, AsrRunError> {
+    let stream_info = match session.api.get_room_play_info(room_id, true).await {
         Ok(info) => info,
-        Err(first) => match session.api.get_room_play_info(live.room_id, false).await {
+        Err(first) => match session.api.get_room_play_info(room_id, false).await {
             Ok(info) => info,
             Err(second) => {
                 return Err(AsrRunError::Retry(format!(
@@ -560,81 +757,188 @@ async fn run_asr_chunk(
             "B 站返回的直播流地址为空（可能已下播）".to_string(),
         ));
     }
+    Ok(stream_info.stream_url)
+}
 
-    let temp = TempAudioFile::new(state_dir.join("audio-tmp"), "mp3");
-    let chunk_start_ms = now_ms();
-    let mut headers = std::collections::BTreeMap::new();
-    headers.insert("User-Agent".to_string(), bilibili::USER_AGENT.to_string());
-    headers.insert(
-        "Referer".to_string(),
-        format!("https://live.bilibili.com/{}", live.room_id),
-    );
-    let cookie = session.credential.cookie_header();
-    if !cookie.trim().is_empty() {
-        headers.insert("Cookie".to_string(), cookie);
+/// 采集前置校验：配置缺失和找不到 ffmpeg 属于「不必马上重试」。
+fn validate_asr_config(cfg: &AudioSubtitleConfig) -> Result<(), AsrRunError> {
+    if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+        return Err(AsrRunError::Skip(
+            "音频转字幕已启用但尚未配置 ASR 接口地址（Base URL）或模型".to_string(),
+        ));
     }
-    let request = AudioCaptureRequest {
-        stream_url: stream_info.stream_url,
-        headers,
-        ffmpeg_path: cfg.ffmpeg_path.clone(),
-        chunk_secs: cfg.chunk_secs,
-        skip_silence: cfg.skip_silence,
-        output_path: temp.path().to_path_buf(),
-    };
+    if !detect_ffmpeg(&cfg.ffmpeg_path) {
+        return Err(AsrRunError::Skip(format!(
+            "找不到可用的 ffmpeg（{}）：安装 ffmpeg 或在设置中填写 ffmpeg_path",
+            cfg.ffmpeg_path
+        )));
+    }
+    Ok(())
+}
 
-    status.stage = PipelineStageState::CapturingAudio;
+fn save_pipeline_status(rt: &RecorderRuntime, status: &RoomPipelineStatus) {
     let _ = rt
         .store
         .with(|store| store.save_pipeline_status(&status.room_id, status));
-    let captured = match asr::capture_audio_chunk(&request).await {
-        Ok(chunk) => chunk,
-        Err(error) => return Err(AsrRunError::Retry(format!("抓取直播音频失败：{error}"))),
-    };
-    status.chunks_processed = status.chunks_processed.saturating_add(1);
-    status.last_chunk_at_ms = Some(now_ms());
-    if captured.silent {
-        status.chunks_skipped_silence = status.chunks_skipped_silence.saturating_add(1);
-        status.stage = PipelineStageState::Idle;
-        return Ok(());
-    }
-    let chunk_end_ms = chunk_start_ms.saturating_add(captured.duration_ms);
-    let audio_bytes = match temp.read() {
-        Ok(bytes) => bytes,
-        Err(error) => return Err(AsrRunError::Retry(format!("读取音频分片失败：{error}"))),
-    };
+}
 
-    status.stage = PipelineStageState::Transcribing;
-    let _ = rt
-        .store
-        .with(|store| store.save_pipeline_status(&status.room_id, status));
+/// 一轮直播会话里音频采集任务的退出原因。
+enum AsrSessionEnd {
+    /// 采集侧正常停止（例如设置里关了音频转字幕，或运行时正在退出）。
+    Stopped,
+    /// 直播间已下播。
+    Offline,
+    /// 开播时间变了：换场了，交给外层按新场次重置状态。
+    NewSession,
+    /// 采集或转写出错。
+    Failed(AsrRunError),
+}
 
-    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
-    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
-        .map_err(|error| AsrRunError::Skip(format!("ASR 接口配置无效：{error}")))?;
-    let transcription = match client
-        .transcribe(
-            audio_bytes,
-            asr::AUDIO_FILENAME,
-            &cfg.language,
-            chunk_start_ms,
-            chunk_end_ms,
-        )
-        .await
+/// 分析侧刷新直播间元信息的结果。
+enum LiveRefresh {
+    Updated(LiveRoomInfo),
+    Offline,
+    NewSession,
+    Transient,
+}
+
+async fn refresh_session_live(session: &Session, live: &LiveRoomInfo) -> LiveRefresh {
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        fetch_live_room(session, live.room_id),
+    )
+    .await
     {
-        Ok(result) => result,
-        Err(error) => return Err(AsrRunError::Retry(format!("音频转写失败：{error}"))),
+        Ok(Ok(Some(updated))) if updated.live_start_ms == live.live_start_ms => {
+            LiveRefresh::Updated(updated)
+        }
+        Ok(Ok(Some(_))) => LiveRefresh::NewSession,
+        Ok(Ok(None)) => LiveRefresh::Offline,
+        Ok(Err(_)) | Err(_) => LiveRefresh::Transient,
+    }
+}
+
+/// 一个直播会话的采集/转写任务：采集在独立任务里持续运行，这里串行消费队列。
+///
+/// 队列让「ASR 转写/等待返回」和「AI 分析」不再阻塞采集：采集任务照常按分片
+/// 时长接着录，分片稍后在分析侧按采集时的时间轴转写并上传。
+async fn run_asr_session(
+    rt: &Arc<RecorderRuntime>,
+    session: &Session,
+    live: &mut LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    state_dir: &Path,
+) -> AsrSessionEnd {
+    let queue = CaptureQueue::new(AUDIO_CHUNK_QUEUE_CAPACITY);
+    let source = LiveCapture {
+        rt: Arc::downgrade(rt),
+        session: session.clone(),
+        live: live.clone(),
+        state_dir: state_dir.to_path_buf(),
     };
+    let mut worker = CaptureWorkerGuard::spawn(capture_worker_loop(source, Arc::clone(&queue)));
+    status.stage = PipelineStageState::CapturingAudio;
+    save_pipeline_status(rt, status);
 
-    // 记录本场转写时长（分钟向上取整）。
-    let minutes = (captured.duration_ms.max(1) as u64).div_ceil(60_000);
-    status.asr_minutes_used = status.asr_minutes_used.saturating_add(minutes);
+    loop {
+        match queue.recv().await {
+            Some(CaptureEvent::Chunk(job)) => {
+                if let Err(error) = transcribe_chunk(rt, live, status, job).await {
+                    worker.abort();
+                    queue.close();
+                    return AsrSessionEnd::Failed(error);
+                }
+                match refresh_session_live(session, live).await {
+                    LiveRefresh::Updated(updated) => *live = updated,
+                    LiveRefresh::Offline => {
+                        worker.abort();
+                        queue.close();
+                        drain_queued_chunks(rt, live, status, &queue).await;
+                        return AsrSessionEnd::Offline;
+                    }
+                    LiveRefresh::NewSession => {
+                        worker.abort();
+                        queue.close();
+                        return AsrSessionEnd::NewSession;
+                    }
+                    LiveRefresh::Transient => {}
+                }
+                auto_analyze_if_due(rt, live, status).await;
+                // AI 分析出错时保留错误状态给控制台看；成功/未到点时继续采集。
+                if status.stage == PipelineStageState::Idle {
+                    status.stage = PipelineStageState::CapturingAudio;
+                }
+                save_pipeline_status(rt, status);
+            }
+            Some(CaptureEvent::Failed(error)) => {
+                worker.abort();
+                queue.close();
+                return AsrSessionEnd::Failed(error);
+            }
+            None => {
+                worker.abort();
+                return AsrSessionEnd::Stopped;
+            }
+        }
+    }
+}
 
-    if transcription.segments.is_empty() {
+/// 下播时把已经抓好的队列分片补转写掉，避免丢掉尾段音频。
+async fn drain_queued_chunks(
+    rt: &RecorderRuntime,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    queue: &CaptureQueue,
+) {
+    while let Some(event) = queue.recv().await {
+        if let CaptureEvent::Chunk(job) = event {
+            if transcribe_chunk(rt, live, status, job).await.is_err() {
+                break;
+            }
+        }
+    }
+    save_pipeline_status(rt, status);
+}
+
+/// 采集 worker 句柄：无论正常退出、显式停止还是任务被 abort，都会终止子任务。
+struct CaptureWorkerGuard {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CaptureWorkerGuard {
+    fn spawn(future: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self {
+            handle: Some(tokio::spawn(future)),
+        }
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for CaptureWorkerGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+/// 把一段字幕写进 outbox 并维护缓存/计数（分片识别和流式识别共用）。
+fn enqueue_subtitle_segments(
+    rt: &RecorderRuntime,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    segments: &[SubtitleSegment],
+) -> Result<(), AsrRunError> {
+    if segments.is_empty() {
         status.stage = PipelineStageState::Idle;
         status.last_error = None;
         return Ok(());
     }
-
     let batch = SubtitleBatch {
         protocol_version: liveloom_contract::PROTOCOL_VERSION,
         batch_id: uuid::Uuid::new_v4(),
@@ -643,9 +947,9 @@ async fn run_asr_chunk(
         streamer_name: live.streamer_name.clone(),
         title: live.title.clone(),
         live_start_ms: live.live_start_ms,
-        window_start_ms: chunk_start_ms,
-        window_end_ms: chunk_end_ms,
-        segments: transcription.segments.clone(),
+        window_start_ms,
+        window_end_ms,
+        segments: segments.to_vec(),
     };
     if let Err(error) = rt.store.with(|store| store.enqueue_subtitle_batch(&batch)) {
         warn!(room = live.room_id, "字幕批次入队失败：{error:#}");
@@ -653,21 +957,143 @@ async fn run_asr_chunk(
     }
     status.subtitles_produced = status
         .subtitles_produced
-        .saturating_add(transcription.segments.len() as u64);
+        .saturating_add(segments.len() as u64);
     status.last_error = None;
     status.stage = PipelineStageState::Idle;
     {
         let mut cache = locked(&rt.room_subtitles);
         let list = cache.entry(live.room_id).or_default();
-        list.extend(transcription.segments.iter().cloned());
+        list.extend(segments.iter().cloned());
         // 字幕缓存至少要覆盖一个 AI 分析间隔，否则间隔调大后窗口开头的字幕会被提前清掉。
         let interval_ms = (rt.settings().pipeline.ai_analysis.analysis_interval_secs as i64)
             .saturating_mul(1_000);
         let keep_ms = PIPELINE_SUBTITLE_WINDOW_MS.max(interval_ms.saturating_add(5 * 60_000));
-        let cutoff = chunk_end_ms.saturating_sub(keep_ms);
+        let cutoff = window_end_ms.saturating_sub(keep_ms);
         list.retain(|segment| segment.end_ms >= cutoff);
     }
     Ok(())
+}
+
+/// 静音判断 → ASR 转写 → 字幕批次入队。
+///
+/// 使用分片在采集侧定好的 `start_ms` / `end_ms`，分析侧排队再久也不会把字幕
+/// 时间轴挪到转写时刻。
+async fn transcribe_chunk(
+    rt: &RecorderRuntime,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+    job: CapturedChunk,
+) -> Result<(), AsrRunError> {
+    let settings = rt.settings();
+    let cfg = settings.pipeline.audio_subtitle.clone();
+    validate_asr_config(&cfg)?;
+    if status.asr_minutes_used >= cfg.max_asr_minutes_per_session {
+        return Err(AsrRunError::Skip(format!(
+            "本场音频转写已达到上限 {} 分钟，本场不再继续转写",
+            cfg.max_asr_minutes_per_session
+        )));
+    }
+
+    let CapturedChunk {
+        temp,
+        audio,
+        start_ms: chunk_start_ms,
+        end_ms: chunk_end_ms,
+    } = job;
+    status.chunks_processed = status.chunks_processed.saturating_add(1);
+    // 用分片在采集侧的实际结束时间，排队等待不会让「最近分片」看起来更新。
+    status.last_chunk_at_ms = Some(chunk_end_ms);
+    if audio.silent {
+        status.chunks_skipped_silence = status.chunks_skipped_silence.saturating_add(1);
+        status.stage = PipelineStageState::Idle;
+        return Ok(());
+    }
+
+    status.stage = PipelineStageState::Transcribing;
+    save_pipeline_status(rt, status);
+
+    let audio_bytes = match temp.read() {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(AsrRunError::Retry(format!("读取音频分片失败：{error}"))),
+    };
+    let endpoint = Endpoint::new(&cfg.base_url, &cfg.model).with_key(cfg.api_key.clone());
+    let client = OpenAiModelClient::new(endpoint, ClientOptions::default())
+        .map_err(|error| AsrRunError::Skip(format!("ASR 接口配置无效：{error}")))?;
+    let transcription = client
+        .transcribe(
+            audio_bytes,
+            asr::AUDIO_FILENAME,
+            &cfg.language,
+            chunk_start_ms,
+            chunk_end_ms,
+        )
+        .await
+        .map_err(|error| AsrRunError::Retry(format!("音频转写失败：{error}")))?;
+
+    // 记录本场转写时长（分钟向上取整）。
+    let minutes = (audio.duration_ms.max(1) as u64).div_ceil(60_000);
+    status.asr_minutes_used = status.asr_minutes_used.saturating_add(minutes);
+
+    enqueue_subtitle_segments(
+        rt,
+        live,
+        status,
+        chunk_start_ms,
+        chunk_end_ms,
+        &transcription.segments,
+    )
+}
+
+/// AI 解析聚合触发：满足任一条件就分析一次——
+/// 1) 距上次分析已满 `analysis_interval_secs` 秒；
+/// 2) 自上次分析后累计的新弹幕达到 `analysis_min_danmaku` 条（0 表示关闭）。
+///
+/// 字幕仍按音频分片实时转写入队，不逐片调用对话模型。
+async fn auto_analyze_if_due(
+    rt: &RecorderRuntime,
+    live: &LiveRoomInfo,
+    status: &mut RoomPipelineStatus,
+) {
+    let settings = rt.settings();
+    let Ok(Some(room)) = rt.store.with(|store| store.managed_room(live.room_id)) else {
+        return;
+    };
+    let (_, ai_on) = effective_pipeline(&settings, &room);
+    if !ai_on {
+        return;
+    }
+    let cfg = &settings.pipeline.ai_analysis;
+    let interval_ms = (cfg.analysis_interval_secs as i64).saturating_mul(1_000);
+    let min_danmaku = cfg.analysis_min_danmaku;
+    let now = now_ms();
+    let since_ms = status
+        .last_analysis_at_ms
+        .unwrap_or(live.live_start_ms)
+        .max(live.live_start_ms);
+    let due_by_time = ai_analysis_due(status, live.live_start_ms, now, interval_ms);
+    let new_danmaku = if min_danmaku > 0 {
+        let buffer = rt.danmaku_buffer(live.room_id);
+        let guard = buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.count_window(since_ms.saturating_add(1), now.saturating_add(1))
+    } else {
+        0
+    };
+    let due_by_count = ai_analysis_by_count(new_danmaku, min_danmaku);
+    if !due_by_time && !due_by_count {
+        return;
+    }
+    match run_ai_analysis(rt, live, status).await {
+        Ok(()) | Err(AiRunError::NoContent) => {
+            status.stage = PipelineStageState::Idle;
+            status.last_error = None;
+        }
+        Err(AiRunError::Skip(message)) => {
+            status.stage = PipelineStageState::Error;
+            status.last_error = Some(message);
+        }
+    }
 }
 
 /// 自动 AI 分析失败的原因。
@@ -1311,6 +1737,12 @@ const PIPELINE_SKIP_DELAY: Duration = Duration::from_secs(60);
 const PIPELINE_DANMAKU_ONLY_INTERVAL: Duration = Duration::from_secs(60);
 /// 字幕缓存与 AI 分析窗口的最大回溯时长。
 const PIPELINE_SUBTITLE_WINDOW_MS: i64 = 15 * 60_000;
+/// 采集任务与分析任务之间最多缓存的音频分片数。
+///
+/// 分析（ASR/AI）偶尔变慢时分片先在这里排队，采集照常进行；队列满时丢弃
+/// 最旧的分片而不是阻塞采集——直播音频是实时的，卡住采集会把后续所有音频
+/// 都漏掉。
+const AUDIO_CHUNK_QUEUE_CAPACITY: usize = 4;
 
 /// 拿锁。临界区里的数据结构在任何退出路径上都保持完整，所以中毒后直接继续用：
 /// 一次 panic 不应该让整个控制台从此打不开。
@@ -4925,4 +5357,183 @@ mod tests {
         // 0 关闭条数触发：哪怕新增上万条也只看时间间隔。
         assert!(!ai_analysis_by_count(10_000, 0));
     }
+
+    // ------------------------------------------------------------------
+    // 采集与分析解耦
+    // ------------------------------------------------------------------
+
+    fn fake_chunk(dir: &Path, start_ms: i64) -> CapturedChunk {
+        let temp = TempAudioFile::new(dir, "mp3");
+        fs::write(temp.path(), b"fake-audio").unwrap();
+        let audio = asr::CapturedAudioChunk {
+            path: temp.path().to_path_buf(),
+            duration_ms: 60_000,
+            speech_spans: Vec::new(),
+            silent: false,
+        };
+        CapturedChunk::new(temp, audio, start_ms)
+    }
+
+    struct FakeCaptureSource {
+        remaining: usize,
+        produced: Arc<std::sync::atomic::AtomicUsize>,
+        dir: PathBuf,
+        base_ms: i64,
+    }
+
+    impl CaptureSource for FakeCaptureSource {
+        fn next_chunk(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CapturedChunk>, AsrRunError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                let index = self.produced.load(std::sync::atomic::Ordering::SeqCst);
+                self.remaining -= 1;
+                self.produced
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let chunk = fake_chunk(&self.dir, self.base_ms + index as i64 * 60_000);
+                Ok(Some(chunk))
+            })
+        }
+    }
+
+    /// 分析侧被 ASR/AI 卡住（不消费队列）时，采集仍要连续产出分片；
+    /// 队列满时丢最旧的分片，最新音频保留且时间轴不因排队/等待漂移。
+    #[tokio::test]
+    async fn capture_keeps_running_while_analysis_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let audio_dir = dir.path().join("audio-tmp");
+        fs::create_dir_all(&audio_dir).unwrap();
+        let base_ms = 1_800_000_000_000i64;
+        let produced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = CaptureQueue::new(2);
+        let source = FakeCaptureSource {
+            remaining: 5,
+            produced: Arc::clone(&produced),
+            dir: audio_dir.clone(),
+            base_ms,
+        };
+        let worker = tokio::spawn(capture_worker_loop(source, Arc::clone(&queue)));
+
+        // 分析侧完全不调用 recv（等价于正阻塞在慢 ASR/AI 请求上）：
+        // 采集侧不被阻塞，5 个分片全部产出、队列保留最新 2 个。
+        let produced_all = tokio::time::timeout(Duration::from_secs(1), async {
+            while produced.load(Ordering::SeqCst) < 5 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(produced_all.is_ok(), "capture must not wait for analysis");
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .expect("worker should finish")
+            .unwrap();
+        assert_eq!(
+            produced.load(Ordering::SeqCst),
+            5,
+            "采集在分析阻塞期间仍应产出全部分片"
+        );
+        assert_eq!(queue.dropped_chunks(), 3);
+        // 被队列淘汰的旧分片临时文件已清理，只剩队列里两个。
+        assert_eq!(fs::read_dir(&audio_dir).unwrap().count(), 2);
+
+        // 模拟 ASR 等待一段时间后才回来消费：时间轴仍是采集时定下的值。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first = match queue.recv().await.expect("queued chunk") {
+            CaptureEvent::Chunk(chunk) => chunk,
+            CaptureEvent::Failed(_) => panic!("unexpected failure event"),
+        };
+        assert_eq!(first.start_ms, base_ms + 3 * 60_000);
+        assert_eq!(first.end_ms, base_ms + 3 * 60_000 + 60_000);
+        let second = match queue.recv().await.expect("queued chunk") {
+            CaptureEvent::Chunk(chunk) => chunk,
+            CaptureEvent::Failed(_) => panic!("unexpected failure event"),
+        };
+        assert_eq!(second.start_ms, base_ms + 4 * 60_000);
+        assert_eq!(second.end_ms, base_ms + 4 * 60_000 + 60_000);
+        // 队列关且消费完：recv 返回 None。
+        assert!(queue.recv().await.is_none());
+        drop(first);
+        drop(second);
+        assert_eq!(
+            fs::read_dir(&audio_dir).unwrap().count(),
+            0,
+            "消费或丢弃后临时音频文件应全部清理"
+        );
+    }
+
+    struct FailingCaptureSource {
+        chunk: Option<CapturedChunk>,
+    }
+
+    impl CaptureSource for FailingCaptureSource {
+        fn next_chunk(
+            &mut self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<CapturedChunk>, AsrRunError>> + Send + '_>>
+        {
+            Box::pin(async move {
+                if let Some(chunk) = self.chunk.take() {
+                    return Ok(Some(chunk));
+                }
+                Err(AsrRunError::Retry("stream ended".to_string()))
+            })
+        }
+    }
+
+    /// 采集先成功交付已抓好的分片再失败时，分析侧要先拿到该分片，再收到错误。
+    #[tokio::test]
+    async fn capture_failure_is_queued_after_already_captured_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = CaptureQueue::new(4);
+        let source = FailingCaptureSource {
+            chunk: Some(fake_chunk(dir.path(), 1_800_000_000_000)),
+        };
+        capture_worker_loop(source, Arc::clone(&queue)).await;
+        match queue.recv().await.expect("chunk delivered before failure") {
+            CaptureEvent::Chunk(chunk) => assert_eq!(chunk.start_ms, 1_800_000_000_000),
+            CaptureEvent::Failed(_) => panic!("chunk should arrive before failure"),
+        }
+        match queue.recv().await.expect("failure delivered") {
+            CaptureEvent::Failed(AsrRunError::Retry(message)) => {
+                assert_eq!(message, "stream ended")
+            }
+            other => panic!(
+                "expected failure event, got {}",
+                if matches!(other, CaptureEvent::Chunk(_)) {
+                    "chunk"
+                } else {
+                    "skip"
+                }
+            ),
+        }
+        assert!(queue.recv().await.is_none());
+    }
+
+    /// 消费侧先阻塞等待，采集入队要唤醒它，而不是一直睡到删队。
+    #[tokio::test]
+    async fn capture_queue_wakes_a_waiting_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = CaptureQueue::new(1);
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move { queue.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        queue.push_chunk(fake_chunk(dir.path(), 1_800_000_000_000));
+        let received = tokio::time::timeout(Duration::from_secs(1), consumer)
+            .await
+            .expect("consumer should be woken")
+            .unwrap()
+            .expect("event");
+        match received {
+            CaptureEvent::Chunk(chunk) => assert_eq!(chunk.start_ms, 1_800_000_000_000),
+            CaptureEvent::Failed(_) => panic!("expected chunk"),
+        }
+        queue.close();
+    }
+
+
 }
