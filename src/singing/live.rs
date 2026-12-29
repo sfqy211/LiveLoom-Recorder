@@ -216,6 +216,7 @@ impl Track {
 
 // 只接受明确报幕和有边界的歌名，歌词和泛泛的点歌请求不作为标题。
 fn announced_title(text: &str) -> Option<String> {
+    let text = text.trim_matches(|c: char| c.is_whitespace() || c == '♪');
     let (intro, rest) = text.split_once('《')?;
     let (name, _) = rest.split_once('》')?;
     let name = name.trim();

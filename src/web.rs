@@ -297,6 +297,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/rooms/{room_id}/analyze-now", post(analyze_room_now))
         .route("/pipeline/test-asr", post(pipeline_test_asr))
         .route("/pipeline/test-ai", post(pipeline_test_ai))
+        .route("/pipeline/ai-models", post(pipeline_ai_models))
         .route("/logs", get(logs_page))
         .route("/upload/flush", post(upload_flush));
     Router::new()
@@ -624,6 +625,20 @@ async fn pipeline_test_ai(
     let outcome = state.runtime.test_ai_endpoint(request).await;
     Ok(Json(json!({
         "ok": outcome.ok,
+        "message": outcome.message,
+        "latency_ms": outcome.latency_ms,
+    })))
+}
+
+async fn pipeline_ai_models(
+    State(state): State<SharedState>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let request: crate::runtime::PipelineAiModelsRequest = parse_optional_json(&body)?;
+    let outcome = state.runtime.fetch_ai_models(request).await;
+    Ok(Json(json!({
+        "ok": outcome.ok,
+        "models": outcome.models,
         "message": outcome.message,
         "latency_ms": outcome.latency_ms,
     })))

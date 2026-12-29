@@ -25,12 +25,14 @@ axum = { version = "0.8", default-features = false, features = [
 base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
-danmaku-kit = { version = "=0.2.1", features = ["bili-api"] }
+danmaku-kit = { version = "=0.2.5", features = ["bili-api"] }
 futures-util = "0.3"
 image = "0.25"
-liveloom-contract = "=0.1.4"
+jieba-rs = "0.12.1"
+liveloom-contract = "=0.1.5"
 md-5 = "0.10"
 mime_guess = "2"
+prost = "0.14"
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }

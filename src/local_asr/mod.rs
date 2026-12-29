@@ -2,14 +2,16 @@
 //!
 //! 模型目录的识别规则与 DeskRadio 保持一致：
 //! - 优先读取 `model.meta.json`（`{"kind": "..."}`）；
+//! - 其次按已知模型目录名识别（如 [`STT_LITE_ID`] 超轻量 CTC）；
 //! - 没有 meta 时按目录里的文件特征判断模型类型；
 //! - `.int8.onnx` 变体优先；
-//! - 流式模型（transducer / paraformer / ctc）走 [`LocalStreamSession`] 连续识别；
-//! - 离线模型（sensevoice / firered / qwen3）按分片整段识别，若模型目录上级有
-//!   `_vad/silero_vad_v5.onnx` 则先用 VAD 切句。
-//!
-//! 引擎本身只负责推理，不关心音频从哪来：直播流 PCM 由 `crate::asr` 负责采集，
-//! 分片音频由运行时解码后送入 [`LocalAsrModel::transcribe_chunk`]。
+//! - 流式模型（transducer / paraformer / ctc）与 [`FUNASR_NANO_ID`]（搭配 `_vad`）走
+//!   [`LocalStreamSession`] 连续识别；X-ASR 自动加载中文热词，Nano 在歌声状态下
+//!   切换为自适应切句；
+//! - 其余离线模型（sensevoice / firered / qwen3）按分片整段识别。
+
+mod nano;
+pub mod x_asr;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,14 +21,75 @@ use sherpa_onnx::{
     OnlineStream, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 
+use self::nano::NanoSpeech;
 use crate::asr::TranscriptionResult;
 use crate::pipeline::SubtitleSegment;
+use crate::singing::tracker::{caption, SingingDetector, SingingTracker};
 
 /// 本地模型喂给识别器时的采样率。
 pub const LOCAL_SAMPLE_RATE: i32 = 16_000;
+/// 超轻量流式 CTC 中文模型 ID（与 DeskRadio 一致）。
+pub const STT_LITE_ID: &str = "sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01";
+/// FunASR-Nano 离线模型 ID（与 DeskRadio 一致；具备 VAD 时走连续滑窗 + 唱歌切句）。
+pub const FUNASR_NANO_ID: &str = "sherpa-onnx-sense-voice-funasr-nano-int8-2025-12-17";
+/// 歌声状态检测的窗口长度（2 秒，16 kHz 单声道）。
+const SINGING_WINDOW_SAMPLES: usize = LOCAL_SAMPLE_RATE as usize * 2;
+/// 流式模型回看音频缓冲上限（3 秒，16 kHz 单声道）。
+const SONG_WINDOW_SAMPLES: usize = LOCAL_SAMPLE_RATE as usize * 3;
 /// 模型目录上级（或自身）VAD 的相对位置。
 const VAD_RELATIVE_DIR: &str = "_vad";
 const VAD_FILENAME: &str = "silero_vad_v5.onnx";
+
+/// 剥离成对的 ASR 控制标签（如 `<|nospeech|>`、`<|zh|>`、`<|BGM|>`），
+/// 折叠连续 ASCII 空白为单个空格并 trim。
+pub fn sanitize_asr_text(raw: &str) -> String {
+    let mut stripped = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix("<|") {
+            if let Some(close_idx) = after_open.find("|>") {
+                let inner = &after_open[..close_idx];
+                if !inner.contains("<|") && !inner.chars().any(char::is_whitespace) {
+                    rest = &after_open[close_idx + 2..];
+                    continue;
+                }
+            }
+            stripped.push('<');
+            rest = &rest[1..];
+        } else {
+            let mut chars = rest.chars();
+            if let Some(ch) = chars.next() {
+                stripped.push(ch);
+                rest = chars.as_str();
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    let mut pending_space = false;
+    for ch in stripped.chars() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 /// 模型家族。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +249,11 @@ fn resolve_model(model_dir: &Path) -> Result<(LocalModelKind, ModelFiles), Strin
         return Err(format!("模型目录不存在：{}", model_dir.display()));
     }
     let mut files = find_model_files(model_dir)?;
+    // 手动安装的超轻量包也使用 model.int8.onnx，按目录名区分 SenseVoice。
     let kind = LocalModelKind::from_meta(model_dir)
+        .or_else(|| {
+            (model_dir.file_name()?.to_str()? == STT_LITE_ID).then_some(LocalModelKind::Ctc)
+        })
         .or_else(|| LocalModelKind::from_files(&files))
         .ok_or_else(|| {
             "无法识别模型类型（缺少 joiner/encoder/model.onnx 等特征文件）".to_string()
@@ -245,11 +312,12 @@ enum LocalEngine {
     Offline(OfflineRecognizer),
 }
 
-/// 已加载的本地识别模型。内部识别器线程安全，由运行时按模型目录缓存复用。
+/// 已加载的本地识别模型。内部识别器线程安全，由运行时按模型目录（X-ASR 含热词）缓存复用。
 pub struct LocalAsrModel {
     pub kind: LocalModelKind,
     pub model_dir: PathBuf,
     pub configured_dir: String,
+    pub is_nano: bool,
     vad_path: Option<PathBuf>,
     engine: LocalEngine,
 }
@@ -259,6 +327,7 @@ impl std::fmt::Debug for LocalAsrModel {
         f.debug_struct("LocalAsrModel")
             .field("kind", &self.kind)
             .field("model_dir", &self.model_dir)
+            .field("is_nano", &self.is_nano)
             .field("vad_path", &self.vad_path)
             .finish_non_exhaustive()
     }
@@ -266,18 +335,27 @@ impl std::fmt::Debug for LocalAsrModel {
 
 impl LocalAsrModel {
     /// 从模型目录加载识别器。加载会读取 ONNX 权重，属于阻塞操作。
-    pub fn load(model_dir: &Path, configured_dir: &str) -> Result<Self, String> {
+    pub fn load(
+        model_dir: &Path,
+        configured_dir: &str,
+        hotwords: &x_asr::LiveHotwords,
+    ) -> Result<Self, String> {
         let (kind, files) = resolve_model(model_dir)?;
+        let vad_path = find_vad(model_dir);
+        let is_nano = kind == LocalModelKind::SenseVoice
+            && model_dir.file_name().and_then(|name| name.to_str()) == Some(FUNASR_NANO_ID)
+            && vad_path.is_some();
         let engine = if kind.is_offline() {
             LocalEngine::Offline(create_offline(kind, &files)?)
         } else {
-            LocalEngine::Streaming(create_online(kind, &files)?)
+            LocalEngine::Streaming(create_online(kind, &files, model_dir, hotwords)?)
         };
         Ok(Self {
             kind,
             model_dir: model_dir.to_path_buf(),
             configured_dir: configured_dir.to_string(),
-            vad_path: find_vad(model_dir),
+            is_nano,
+            vad_path,
             engine,
         })
     }
@@ -286,25 +364,58 @@ impl LocalAsrModel {
         self.kind.is_streaming()
     }
 
-    /// 流式模型开启一条持续的识别会话。
+    /// 是否支持连续 PCM 实时识别（所有流式模型 + 具备 Silero VAD 的 FunASR-Nano）。
+    pub fn is_continuous(&self) -> bool {
+        self.kind.is_streaming() || self.is_nano
+    }
+
+    /// 流式模型或 FunASR-Nano 开启一条持续的识别会话。
     pub fn start_stream(
         self: &Arc<Self>,
         start_ms: i64,
+        room_id: Option<u64>,
         language: &str,
+        ced_dir: Option<&Path>,
     ) -> Result<LocalStreamSession, String> {
-        let LocalEngine::Streaming(recognizer) = &self.engine else {
-            return Err(format!(
-                "模型类型 {} 不是流式模型，不能开启流式识别",
-                self.kind.as_str()
-            ));
+        let backend = match &self.engine {
+            LocalEngine::Streaming(recognizer) => StreamBackend::Online {
+                stream: recognizer.create_stream(),
+                audio: Vec::new(),
+                last_final_sample: 0,
+            },
+            LocalEngine::Offline(_) if self.is_nano => {
+                let vad_path = self
+                    .vad_path
+                    .as_deref()
+                    .ok_or_else(|| "FunASR-Nano 连续模式缺少 Silero VAD 模型".to_string())?;
+                // Nano 用滑动窗口处理长句，VAD 只负责检测讲话起止，保留轻声和短促发言。
+                let vad = create_vad_with(vad_path, 15.0, 0.35, 0.35, 0.12)?;
+                StreamBackend::Nano {
+                    vad,
+                    speech: NanoSpeech::default(),
+                }
+            }
+            LocalEngine::Offline(_) => {
+                return Err(format!(
+                    "模型类型 {} 不是流式模型，不能开启连续识别",
+                    self.kind.as_str()
+                ));
+            }
         };
+        let detector = ced_dir.and_then(SingingDetector::load);
+        let mut tracker = SingingTracker::new();
+        tracker.set_available(detector.is_some());
+        tracker.reset_for_room(room_id);
         Ok(LocalStreamSession {
             model: Arc::clone(self),
-            stream: recognizer.create_stream(),
+            backend,
             start_ms,
+            room_id,
             audio_samples: 0,
-            last_final_sample: 0,
             language: (!language.trim().is_empty()).then(|| language.trim().to_string()),
+            detector,
+            tracker,
+            singing_buf: Vec::new(),
         })
     }
 
@@ -320,17 +431,28 @@ impl LocalAsrModel {
             return Err("转写的时间窗口不合法：end_ms 必须大于 start_ms".to_string());
         }
         let language = (!language.trim().is_empty()).then(|| language.trim().to_string());
+        let mut detector =
+            crate::singing::bundled_ced_dir(Some(&self.model_dir)).and_then(|d| SingingDetector::load(&d));
         let mut segments = Vec::new();
         if !samples.is_empty() {
             match &self.engine {
                 LocalEngine::Streaming(recognizer) => {
                     if let Some(text) = recognize_online_chunk(recognizer, samples) {
-                        segments.push(build_segment(start_ms, end_ms, text, language.clone()));
+                        let singing = detector
+                            .as_mut()
+                            .is_some_and(|d| d.detect(samples, end_ms));
+                        let formatted = caption(&text, singing);
+                        if !formatted.is_empty() {
+                            segments.push(build_segment(
+                                start_ms,
+                                end_ms,
+                                formatted,
+                                language.clone(),
+                            ));
+                        }
                     }
                 }
                 LocalEngine::Offline(recognizer) => {
-                    // VAD 对纯说话很有效，但唱歌/强背景音乐上可能只检出很短的片段，
-                    // 把整段歌词都丢掉。VAD 覆盖率不够一半时退回整块识别。
                     let mut vad_segments: Vec<(i64, i64, String)> = Vec::new();
                     let mut vad_samples = 0_i64;
                     if let Some(vad_path) = &self.vad_path {
@@ -343,9 +465,16 @@ impl LocalAsrModel {
                             let to_samples =
                                 from_samples.saturating_add(segment_samples.len() as i64);
                             vad_samples = vad_samples.saturating_add(segment_samples.len() as i64);
-                            if let Some(text) = recognize_offline_chunk(recognizer, segment_samples)
-                            {
-                                vad_segments.push((from_samples, to_samples, text));
+                            if let Some(text) = decode_offline(recognizer, segment_samples) {
+                                let singing = detector.as_mut().is_some_and(|d| {
+                                    let seg_end = start_ms
+                                        .saturating_add(to_samples * 1_000 / LOCAL_SAMPLE_RATE as i64);
+                                    d.detect(segment_samples, seg_end)
+                                });
+                                let formatted = caption(&text, singing);
+                                if !formatted.is_empty() {
+                                    vad_segments.push((from_samples, to_samples, formatted));
+                                }
                             }
                             vad.pop();
                         }
@@ -368,8 +497,19 @@ impl LocalAsrModel {
                                 language.clone(),
                             ));
                         }
-                    } else if let Some(text) = recognize_offline_chunk(recognizer, samples) {
-                        segments.push(build_segment(start_ms, end_ms, text, language.clone()));
+                    } else if let Some(text) = decode_offline(recognizer, samples) {
+                        let singing = detector
+                            .as_mut()
+                            .is_some_and(|d| d.detect(samples, end_ms));
+                        let formatted = caption(&text, singing);
+                        if !formatted.is_empty() {
+                            segments.push(build_segment(
+                                start_ms,
+                                end_ms,
+                                formatted,
+                                language.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -399,13 +539,13 @@ fn build_segment(
     segment
 }
 
-fn recognize_offline_chunk(recognizer: &OfflineRecognizer, samples: &[f32]) -> Option<String> {
+pub(super) fn decode_offline(recognizer: &OfflineRecognizer, samples: &[f32]) -> Option<String> {
     let stream = recognizer.create_stream();
     stream.accept_waveform(LOCAL_SAMPLE_RATE, samples);
     recognizer.decode(&stream);
     stream
         .get_result()
-        .map(|result| result.text.trim().to_string())
+        .map(|result| sanitize_asr_text(&result.text))
         .filter(|text| !text.is_empty())
 }
 
@@ -418,11 +558,16 @@ fn recognize_online_chunk(recognizer: &OnlineRecognizer, samples: &[f32]) -> Opt
     }
     recognizer
         .get_result(&stream)
-        .map(|result| result.text.trim().to_string())
+        .map(|result| sanitize_asr_text(&result.text))
         .filter(|text| !text.is_empty())
 }
 
-fn create_online(kind: LocalModelKind, files: &ModelFiles) -> Result<OnlineRecognizer, String> {
+fn create_online(
+    kind: LocalModelKind,
+    files: &ModelFiles,
+    model_dir: &Path,
+    hotwords: &x_asr::LiveHotwords,
+) -> Result<OnlineRecognizer, String> {
     let mut config = OnlineRecognizerConfig::default();
     match kind {
         LocalModelKind::Transducer => {
@@ -435,6 +580,7 @@ fn create_online(kind: LocalModelKind, files: &ModelFiles) -> Result<OnlineRecog
             config.model_config.paraformer.decoder = files.decoder.clone();
         }
         LocalModelKind::Ctc => {
+            config.model_config.num_threads = 1;
             config.model_config.zipformer2_ctc.model =
                 files.encoder.clone().or(files.model_onnx.clone());
         }
@@ -447,6 +593,9 @@ fn create_online(kind: LocalModelKind, files: &ModelFiles) -> Result<OnlineRecog
     config.rule1_min_trailing_silence = 2.4;
     config.rule2_min_trailing_silence = 1.2;
     config.rule3_min_utterance_length = 20.0;
+    if kind == LocalModelKind::Transducer && x_asr::is_model_dir(model_dir) {
+        x_asr::configure_live(&mut config, model_dir, hotwords);
+    }
     OnlineRecognizer::create(&config)
         .ok_or_else(|| format!("创建 OnlineRecognizer 失败（模型 {}）", kind.as_str()))
 }
@@ -480,15 +629,25 @@ fn create_vad(
     max_speech_duration: f32,
     min_silence_duration: f32,
 ) -> Result<VoiceActivityDetector, String> {
+    create_vad_with(model_path, max_speech_duration, min_silence_duration, 0.5, 0.25)
+}
+
+fn create_vad_with(
+    model_path: &Path,
+    max_speech_duration: f32,
+    min_silence_duration: f32,
+    threshold: f32,
+    min_speech_duration: f32,
+) -> Result<VoiceActivityDetector, String> {
     if !model_path.is_file() {
         return Err(format!("缺少 VAD 模型：{}", model_path.display()));
     }
     let config = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(clean_path(model_path)),
-            threshold: 0.5,
+            threshold,
             min_silence_duration,
-            min_speech_duration: 0.25,
+            min_speech_duration,
             window_size: 512,
             max_speech_duration,
         },
@@ -498,7 +657,7 @@ fn create_vad(
         .ok_or_else(|| format!("创建 Silero VAD 失败：{}", model_path.display()))
 }
 
-/// 流式识别产生的一个定稿片段（绝对 Unix 毫秒时间轴）。
+/// 连续识别产生的一个定稿片段（绝对 Unix 毫秒时间轴）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRecognizedSegment {
     pub start_ms: i64,
@@ -507,14 +666,29 @@ pub struct LocalRecognizedSegment {
     pub language: Option<String>,
 }
 
-/// 流式识别会话：持续喂入 16 kHz 单声道采样，命中端点时产出一个定稿片段。
+enum StreamBackend {
+    Online {
+        stream: OnlineStream,
+        audio: Vec<f32>,
+        last_final_sample: u64,
+    },
+    Nano {
+        vad: VoiceActivityDetector,
+        speech: NanoSpeech,
+    },
+}
+
+/// 连续识别会话：持续喂入 16 kHz 单声道采样，命中端点或切句点时产出定稿片段。
 pub struct LocalStreamSession {
     model: Arc<LocalAsrModel>,
-    stream: OnlineStream,
+    backend: StreamBackend,
     start_ms: i64,
+    room_id: Option<u64>,
     audio_samples: u64,
-    last_final_sample: u64,
     language: Option<String>,
+    detector: Option<SingingDetector>,
+    tracker: SingingTracker,
+    singing_buf: Vec<f32>,
 }
 
 impl LocalStreamSession {
@@ -523,79 +697,202 @@ impl LocalStreamSession {
         samples_to_ms(self.audio_samples)
     }
 
+    #[allow(dead_code)]
     pub fn audio_samples(&self) -> u64 {
         self.audio_samples
     }
 
-    /// 喂入一段 16 kHz 单声道采样，返回刚刚定稿的片段（通常为 0 或 1 个）。
-    pub fn accept(&mut self, samples: &[f32]) -> Vec<LocalRecognizedSegment> {
-        let LocalEngine::Streaming(recognizer) = &self.model.engine else {
-            return Vec::new();
+    fn update_singing_tracker(&mut self, samples: &[f32], audio_ms: i64) {
+        let Some(detector) = self.detector.as_mut() else {
+            return;
         };
-        self.stream.accept_waveform(LOCAL_SAMPLE_RATE, samples);
-        self.audio_samples = self.audio_samples.saturating_add(samples.len() as u64);
-        while recognizer.is_ready(&self.stream) {
-            recognizer.decode(&self.stream);
-        }
-        if !recognizer.is_endpoint(&self.stream) {
-            return Vec::new();
-        }
-        let text = recognizer
-            .get_result(&self.stream)
-            .map(|result| result.text.trim().to_string())
-            .filter(|text| !text.is_empty());
-        recognizer.reset(&self.stream);
-        let from_sample = self.last_final_sample;
-        self.last_final_sample = self.audio_samples;
-        match text {
-            Some(text) => {
-                let start_ms = self.start_ms.saturating_add(samples_to_ms(from_sample));
-                let end_ms = self
-                    .start_ms
-                    .saturating_add(samples_to_ms(self.audio_samples))
-                    .max(start_ms.saturating_add(1));
-                vec![LocalRecognizedSegment {
-                    start_ms,
-                    end_ms,
-                    text,
-                    language: self.language.clone(),
-                }]
-            }
-            None => Vec::new(),
+        self.singing_buf.extend_from_slice(samples);
+        while self.singing_buf.len() >= SINGING_WINDOW_SAMPLES {
+            let window: Vec<f32> = self.singing_buf.drain(..SINGING_WINDOW_SAMPLES).collect();
+            let analysis = detector.analyze(&window);
+            let now_secs = self.start_ms.saturating_add(audio_ms) / 1_000;
+            self.tracker
+                .ingest_window(self.room_id, analysis, audio_ms, now_secs);
         }
     }
 
-    /// 音频流结束：把识别器里剩余的文本收尾成一个片段。
-    pub fn finish(&mut self) -> Option<LocalRecognizedSegment> {
-        let LocalEngine::Streaming(recognizer) = &self.model.engine else {
-            return None;
-        };
-        self.stream.input_finished();
-        while recognizer.is_ready(&self.stream) {
-            recognizer.decode(&self.stream);
+    /// 喂入一段 16 kHz 单声道采样，返回刚刚定稿的片段。
+    pub fn accept(&mut self, samples: &[f32]) -> Vec<LocalRecognizedSegment> {
+        self.audio_samples = self.audio_samples.saturating_add(samples.len() as u64);
+        let audio_ms = samples_to_ms(self.audio_samples);
+        self.update_singing_tracker(samples, audio_ms);
+        let now_secs = self.start_ms.saturating_add(audio_ms) / 1_000;
+        let singing_mode = self.tracker.is_singing_for(self.room_id, now_secs);
+
+        match (&self.model.engine, &mut self.backend) {
+            (
+                LocalEngine::Streaming(recognizer),
+                StreamBackend::Online {
+                    stream,
+                    audio,
+                    last_final_sample,
+                },
+            ) => {
+                if self.detector.is_some() {
+                    audio.extend_from_slice(samples);
+                    if audio.len() > SONG_WINDOW_SAMPLES {
+                        audio.drain(..audio.len() - SONG_WINDOW_SAMPLES);
+                    }
+                }
+                stream.accept_waveform(LOCAL_SAMPLE_RATE, samples);
+                while recognizer.is_ready(stream) {
+                    recognizer.decode(stream);
+                }
+                if !recognizer.is_endpoint(stream) {
+                    return Vec::new();
+                }
+                let raw_text = recognizer
+                    .get_result(stream)
+                    .map(|result| sanitize_asr_text(&result.text))
+                    .filter(|text| !text.is_empty());
+                recognizer.reset(stream);
+                let from_sample = *last_final_sample;
+                *last_final_sample = self.audio_samples;
+                let end_ms = self
+                    .start_ms
+                    .saturating_add(audio_ms)
+                    .max(self.start_ms.saturating_add(samples_to_ms(from_sample)).saturating_add(1));
+                let formatted = raw_text.and_then(|text| {
+                    let singing = singing_mode
+                        || self
+                            .detector
+                            .as_mut()
+                            .is_some_and(|d| d.detect(audio, end_ms));
+                    let out = caption(&text, singing);
+                    (!out.is_empty()).then_some(out)
+                });
+                audio.clear();
+                match formatted {
+                    Some(text) => {
+                        let start_ms = self.start_ms.saturating_add(samples_to_ms(from_sample));
+                        vec![LocalRecognizedSegment {
+                            start_ms,
+                            end_ms,
+                            text,
+                            language: self.language.clone(),
+                        }]
+                    }
+                    None => Vec::new(),
+                }
+            }
+            (LocalEngine::Offline(recognizer), StreamBackend::Nano { vad, speech }) => {
+                let lines = speech.ingest(
+                    recognizer,
+                    vad,
+                    self.detector.as_mut(),
+                    samples,
+                    audio_ms,
+                    singing_mode,
+                );
+                lines
+                    .into_iter()
+                    .filter_map(|line| {
+                        let text = sanitize_asr_text(&line.text);
+                        (!text.is_empty()).then(|| {
+                            let start_ms = self.start_ms.saturating_add(line.start_ms);
+                            let end_ms = self
+                                .start_ms
+                                .saturating_add(line.end_ms)
+                                .max(start_ms.saturating_add(1));
+                            LocalRecognizedSegment {
+                                start_ms,
+                                end_ms,
+                                text,
+                                language: self.language.clone(),
+                            }
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
         }
-        let text = recognizer
-            .get_result(&self.stream)
-            .map(|result| result.text.trim().to_string())
-            .filter(|text| !text.is_empty())?;
-        let start_ms = self
-            .start_ms
-            .saturating_add(samples_to_ms(self.last_final_sample));
-        let end_ms = self
-            .start_ms
-            .saturating_add(samples_to_ms(self.audio_samples))
-            .max(start_ms.saturating_add(1));
-        self.last_final_sample = self.audio_samples;
-        Some(LocalRecognizedSegment {
-            start_ms,
-            end_ms,
-            text,
-            language: self.language.clone(),
-        })
+    }
+
+    /// 音频流结束：把识别器里剩余的文本收尾成定稿片段。
+    pub fn finish(&mut self) -> Vec<LocalRecognizedSegment> {
+        let audio_ms = samples_to_ms(self.audio_samples);
+        let now_secs = self.start_ms.saturating_add(audio_ms) / 1_000;
+        let singing_mode = self.tracker.is_singing_for(self.room_id, now_secs);
+        match (&self.model.engine, &mut self.backend) {
+            (
+                LocalEngine::Streaming(recognizer),
+                StreamBackend::Online {
+                    stream,
+                    audio,
+                    last_final_sample,
+                },
+            ) => {
+                stream.input_finished();
+                while recognizer.is_ready(stream) {
+                    recognizer.decode(stream);
+                }
+                let raw_text = recognizer
+                    .get_result(stream)
+                    .map(|result| sanitize_asr_text(&result.text))
+                    .filter(|text| !text.is_empty());
+                let from_sample = *last_final_sample;
+                *last_final_sample = self.audio_samples;
+                let end_ms = self
+                    .start_ms
+                    .saturating_add(audio_ms)
+                    .max(self.start_ms.saturating_add(samples_to_ms(from_sample)).saturating_add(1));
+                let formatted = raw_text.and_then(|text| {
+                    let singing = singing_mode
+                        || self
+                            .detector
+                            .as_mut()
+                            .is_some_and(|d| d.detect(audio, end_ms));
+                    let out = caption(&text, singing);
+                    (!out.is_empty()).then_some(out)
+                });
+                audio.clear();
+                match formatted {
+                    Some(text) => {
+                        let start_ms = self.start_ms.saturating_add(samples_to_ms(from_sample));
+                        vec![LocalRecognizedSegment {
+                            start_ms,
+                            end_ms,
+                            text,
+                            language: self.language.clone(),
+                        }]
+                    }
+                    None => Vec::new(),
+                }
+            }
+            (LocalEngine::Offline(recognizer), StreamBackend::Nano { vad, speech }) => {
+                vad.flush();
+                speech
+                    .flush(recognizer, vad, self.detector.as_mut(), audio_ms)
+                    .into_iter()
+                    .filter_map(|line| {
+                        let text = sanitize_asr_text(&line.text);
+                        (!text.is_empty()).then(|| {
+                            let start_ms = self.start_ms.saturating_add(line.start_ms);
+                            let end_ms = self
+                                .start_ms
+                                .saturating_add(line.end_ms)
+                                .max(start_ms.saturating_add(1));
+                            LocalRecognizedSegment {
+                                start_ms,
+                                end_ms,
+                                text,
+                                language: self.language.clone(),
+                            }
+                        })
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
 }
 
-fn samples_to_ms(samples: u64) -> i64 {
+pub(super) fn samples_to_ms(samples: u64) -> i64 {
     let millis = samples.saturating_mul(1_000) / LOCAL_SAMPLE_RATE as u64;
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
@@ -606,6 +903,25 @@ mod tests {
 
     fn write(dir: &Path, name: &str, content: &str) {
         std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    #[test]
+    fn sanitize_asr_text_strips_control_tags_and_collapses_whitespace() {
+        assert_eq!(sanitize_asr_text("<|nospeech|>"), "");
+        assert_eq!(sanitize_asr_text("  <|nospeech|>  "), "");
+        assert_eq!(
+            sanitize_asr_text("<|zh|><|NEUTRAL|><|Speech|>你好世界"),
+            "你好世界"
+        );
+        assert_eq!(sanitize_asr_text("hello <|BGM|> world"), "hello world");
+        assert_eq!(sanitize_asr_text("a < b"), "a < b");
+        assert_eq!(
+            sanitize_asr_text("foo\t\r\n<|Event_UNK|>\n  bar"),
+            "foo bar"
+        );
+        assert_eq!(sanitize_asr_text("<| a b |>"), "<| a b |>");
+        assert_eq!(sanitize_asr_text("<|outer <|inner|>"), "<|outer");
+        assert_eq!(sanitize_asr_text("你好<|nospeech|>世界"), "你好世界");
     }
 
     #[test]
@@ -620,6 +936,18 @@ mod tests {
         assert_eq!(layout.kind, LocalModelKind::Transducer);
         assert!(layout.kind.is_streaming());
         assert_eq!(layout.vad_path, None);
+    }
+
+    #[test]
+    fn resolves_lite_ctc_by_directory_name_without_meta() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(STT_LITE_ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, "model.int8.onnx", "x");
+        write(&dir, "tokens.txt", "0 <blank>\n");
+        let layout = inspect_model_dir(&dir).unwrap();
+        assert_eq!(layout.kind, LocalModelKind::Ctc);
+        assert!(layout.kind.is_streaming());
     }
 
     #[test]
@@ -654,7 +982,6 @@ mod tests {
         assert!(inspect_model_dir(dir.path()).is_err());
         write(dir.path(), "encoder.onnx", "x");
         write(dir.path(), "decoder.onnx", "x");
-        // 缺 tokens.txt 且缺 joiner：无法识别为完整模型
         assert!(inspect_model_dir(dir.path()).is_err());
         assert!(inspect_model_dir(&dir.path().join("missing")).is_err());
     }

@@ -1,6 +1,7 @@
 //! 本地录播的歌曲候选。先连接同一段演唱，再按实际时间和歌声占比筛选。
 pub(crate) mod live;
 mod model;
+pub(crate) mod tracker;
 
 pub(crate) fn bundled_models() -> Option<std::path::PathBuf> {
     let root = match std::env::var_os("LIVELOOM_MODELS_DIR") {
@@ -8,6 +9,26 @@ pub(crate) fn bundled_models() -> Option<std::path::PathBuf> {
         None => std::env::current_exe().ok()?.parent()?.join("models"),
     };
     root.join("zh/model.int8.onnx").is_file().then_some(root)
+}
+
+/// 定位 CED Tiny 歌声检测模型目录（供直播字幕 `♪` 标注与唱歌切句状态机共用）。
+pub(crate) fn bundled_ced_dir(asr_model_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let is_valid = |dir: &std::path::Path| {
+        dir.join("model.int8.onnx").is_file() && dir.join("class_labels_indices.csv").is_file()
+    };
+    let root = match std::env::var_os("LIVELOOM_MODELS_DIR") {
+        Some(path) => Some(PathBuf::from(path)),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("models"))),
+    };
+    if let Some(ced) = root.map(|r| r.join("ced")).filter(|d| is_valid(d)) {
+        return Some(ced);
+    }
+    asr_model_dir
+        .and_then(|dir| dir.parent())
+        .map(|parent| parent.join("ced"))
+        .filter(|d| is_valid(d))
 }
 mod spectrum;
 #[cfg(test)]

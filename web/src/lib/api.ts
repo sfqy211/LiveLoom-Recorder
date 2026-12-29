@@ -11,6 +11,8 @@ import type {
   HubSyncResponse,
   HubTestResponse,
   LogsResponse,
+  PipelineAiModelsRequest,
+  PipelineAiModelsResponse,
   PipelineTestAiRequest,
   PipelineTestAsrRequest,
   PipelineTestResponse,
@@ -145,6 +147,9 @@ export const api = {
     testAsr: (body?: PipelineTestAsrRequest) => request<PipelineTestResponse>('/pipeline/test-asr', post(body)),
     /** 用设置页里的表单值测 AI 对话接口；不传 body 时测已保存的配置。 */
     testAi: (body?: PipelineTestAiRequest) => request<PipelineTestResponse>('/pipeline/test-ai', post(body)),
+    /** 用设置页里的表单值拉取 AI 模型列表；不传 body 时用已保存的配置。 */
+    fetchAiModels: (body?: PipelineAiModelsRequest) =>
+      request<PipelineAiModelsResponse>('/pipeline/ai-models', post(body)),
   },
 
   accounts: {

@@ -420,6 +420,7 @@ impl Store {
                         cfg.model,
                         cfg.language,
                         cfg.local_model_dir,
+                        cfg.x_asr_hotwords,
                         cfg.chunk_secs,
                         cfg.skip_silence
                     ]),

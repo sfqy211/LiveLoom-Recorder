@@ -783,10 +783,15 @@ fn validate_asr_config(cfg: &AudioSubtitleConfig) -> Result<(), AsrRunError> {
     Ok(())
 }
 
+/// 本地模型缓存键：`(模型目录, 主播昵称热词, 自定义热词)`。
+/// 仅 X-ASR 模型按主播昵称和自定义热词区分，其余模型在多房间间共用同一实例。
+type LocalModelCacheKey = (PathBuf, String, Vec<String>);
+
 /// 加载（或复用缓存中的）本地 sherpa-onnx 模型。
 async fn load_local_model(
     rt: &RecorderRuntime,
     cfg: &AudioSubtitleConfig,
+    anchor: Option<&str>,
 ) -> Result<Arc<local_asr::LocalAsrModel>, AsrRunError> {
     let configured = cfg.local_model_dir.trim().to_string();
     if configured.is_empty() {
@@ -801,14 +806,29 @@ async fn load_local_model(
             path.display()
         )));
     }
-    let key = std::fs::canonicalize(&path).unwrap_or(path);
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    let is_x_asr = local_asr::x_asr::is_model_dir(&canonical);
+    let hotwords = if is_x_asr {
+        local_asr::x_asr::LiveHotwords {
+            anchor: anchor.unwrap_or_default().trim().to_string(),
+            custom: cfg.x_asr_hotwords.clone(),
+        }
+    } else {
+        local_asr::x_asr::LiveHotwords::default()
+    };
+    let key: LocalModelCacheKey = (
+        canonical.clone(),
+        hotwords.anchor.clone(),
+        hotwords.custom.clone(),
+    );
     if let Some(model) = locked(&rt.local_models).get(&key).cloned() {
         return Ok(model);
     }
-    let load_path = key.clone();
+    let load_path = canonical;
     let load_configured = configured.clone();
+    let load_hotwords = hotwords;
     let loaded = tokio::task::spawn_blocking(move || {
-        local_asr::LocalAsrModel::load(&load_path, &load_configured)
+        local_asr::LocalAsrModel::load(&load_path, &load_configured, &load_hotwords)
     })
     .await
     .map_err(|error| AsrRunError::Skip(format!("加载本地 ASR 模型失败：{error}")))?;
@@ -890,6 +910,7 @@ fn local_stream_config_changed(
     room_id: u64,
     configured_dir: &str,
     detect_songs: bool,
+    x_asr_hotwords: &[String],
 ) -> bool {
     let settings = rt.settings();
     let Ok(Some(room)) = rt.store.with(|store| store.managed_room(room_id)) else {
@@ -903,6 +924,7 @@ fn local_stream_config_changed(
     cfg.detect_songs != detect_songs
         || cfg.provider != PROVIDER_LOCAL_SHERPA
         || cfg.local_model_dir.trim() != configured_dir.trim()
+        || cfg.x_asr_hotwords.as_slice() != x_asr_hotwords
 }
 
 fn start_song_feed(
@@ -1006,15 +1028,21 @@ async fn local_streaming_worker_run(
     let stream_start_ms = now_ms().max(live.live_start_ms);
     let mut songs =
         song_models.map(|root| start_song_feed(store, live.clone(), root, stream_start_ms));
+    let ced_dir = crate::singing::bundled_ced_dir(Some(&model.model_dir));
     let mut recognizer = model
-        .start_stream(stream_start_ms, &cfg.language)
+        .start_stream(
+            stream_start_ms,
+            Some(live.room_id),
+            &cfg.language,
+            ced_dir.as_deref(),
+        )
         .map_err(|error| AsrRunError::Skip(format!("启动本地流式识别失败：{error}")))?;
     let mut last_config_check = Instant::now();
     let mut last_progress_ms = 0_i64;
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            if let Some(segment) = recognizer.finish() {
+            for segment in recognizer.finish() {
                 if let Some(feed) = songs.as_mut() {
                     feed.subtitle(&segment);
                 }
@@ -1032,10 +1060,11 @@ async fn local_streaming_worker_run(
                     live.room_id,
                     configured_dir,
                     cfg.detect_songs,
+                    &cfg.x_asr_hotwords,
                 );
             drop(rt_arc);
             if changed {
-                if let Some(segment) = recognizer.finish() {
+                for segment in recognizer.finish() {
                     if let Some(feed) = songs.as_mut() {
                         feed.subtitle(&segment);
                     }
@@ -1052,7 +1081,7 @@ async fn local_streaming_worker_run(
         {
             Ok(Some(samples)) => samples,
             Ok(None) => {
-                if let Some(segment) = recognizer.finish() {
+                for segment in recognizer.finish() {
                     if let Some(feed) = songs.as_mut() {
                         feed.subtitle(&segment);
                     }
@@ -1212,10 +1241,10 @@ async fn run_asr_session(
     if let Err(error) = validate_asr_config(&cfg) {
         return AsrSessionEnd::Failed(error);
     }
-    // 本地流式模型走连续 PCM 路径；本地离线模型与云端一样按分片识别。
+    // 本地流式模型与具备 VAD 的 FunASR-Nano 走连续 PCM 路径；其余本地离线模型按分片识别。
     let local_model = if cfg.provider == PROVIDER_LOCAL_SHERPA {
-        match load_local_model(rt, &cfg).await {
-            Ok(model) if model.is_streaming() => {
+        match load_local_model(rt, &cfg, Some(&live.streamer_name)).await {
+            Ok(model) if model.is_continuous() => {
                 return run_local_streaming_session(rt, session, live, status, model, &cfg).await;
             }
             Ok(model) => Some(model),
@@ -1696,6 +1725,7 @@ pub struct AudioSubtitleView {
     pub api_key_configured: bool,
     pub model: String,
     pub local_model_dir: String,
+    pub x_asr_hotwords: Vec<String>,
     pub language: String,
     pub chunk_secs: u64,
     pub skip_silence: bool,
@@ -1738,6 +1768,7 @@ impl From<&RuntimeSettings> for SettingsView {
                     api_key_configured: audio.api_key.is_set(),
                     model: audio.model.clone(),
                     local_model_dir: audio.local_model_dir.clone(),
+                    x_asr_hotwords: audio.x_asr_hotwords.clone(),
                     language: audio.language.clone(),
                     chunk_secs: audio.chunk_secs,
                     skip_silence: audio.skip_silence,
@@ -1812,6 +1843,8 @@ pub struct AudioSubtitlePatch {
     pub model: Option<String>,
     #[serde(default)]
     pub local_model_dir: Option<String>,
+    #[serde(default)]
+    pub x_asr_hotwords: Option<Vec<String>>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
@@ -2008,6 +2041,26 @@ pub struct PipelineAiTestRequest {
     pub model: Option<String>,
 }
 
+/// `POST /api/v1/pipeline/ai-models` 的请求体。
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PipelineAiModelsRequest {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// 拉取 AI 模型列表的结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PipelineModelsOutcome {
+    pub ok: bool,
+    pub models: Vec<String>,
+    pub message: String,
+    pub latency_ms: u64,
+}
+
 /// 模型接口连通性测试的结果。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PipelineTestOutcome {
@@ -2174,8 +2227,8 @@ pub struct RecorderRuntime {
     room_anchor: Mutex<HashMap<u64, i64>>,
     /// 每个房间的 Stage 2 流水线后台任务。
     pipeline_tasks: Mutex<HashMap<u64, JoinHandle<()>>>,
-    /// 本地 sherpa-onnx 模型缓存：同一模型目录加载一次，供多个房间共享。
-    local_models: Mutex<HashMap<PathBuf, Arc<local_asr::LocalAsrModel>>>,
+    /// 本地 sherpa-onnx 模型缓存：同一模型目录（X-ASR 含热词）加载一次，供多个房间共享。
+    local_models: Mutex<HashMap<LocalModelCacheKey, Arc<local_asr::LocalAsrModel>>>,
     /// 串行化手动「立即解析」，避免连点重复计费。
     analyze_gate: tokio::sync::Mutex<()>,
     /// 自动更新管理器：检查、下载、校验与安装更新。
@@ -3468,12 +3521,7 @@ impl RecorderRuntime {
             return;
         };
         let mut updated = room;
-        updated.streamer_uid = metadata.streamer_uid;
-        updated.streamer_name = metadata.streamer_name;
-        updated.title = metadata.title;
-        updated.avatar_url = metadata.avatar_url;
-        updated.cover_url = metadata.cover_url;
-        updated.guild = metadata.guild;
+        merge_room_metadata(&mut updated, metadata);
         updated.updated_at_ms = now_ms();
         if let Err(error) = self.store.with(|store| store.upsert_managed_room(&updated)) {
             warn!("保存房间 {} 的信息失败：{error:#}", updated.room_id);
@@ -3861,6 +3909,16 @@ impl RecorderRuntime {
                 if let Some(value) = &audio.local_model_dir {
                     config.local_model_dir = value.trim().to_string();
                 }
+                if let Some(words) = &audio.x_asr_hotwords {
+                    let mut normalized = Vec::new();
+                    for raw in words {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() && !normalized.iter().any(|w| w == trimmed) {
+                            normalized.push(trimmed.to_string());
+                        }
+                    }
+                    config.x_asr_hotwords = normalized;
+                }
                 if let Some(value) = &audio.language {
                     config.language = value.trim().to_string();
                 }
@@ -3932,10 +3990,12 @@ impl RecorderRuntime {
             }
             inner.plan.set_capacity(settings.account_capacity);
         }
-        // 本地模型目录或识别提供方变了：丢弃已加载的模型缓存，后续会话按新配置重载。
+        // 本地模型目录、识别提供方或热词变了：丢弃已加载的模型缓存，后续会话按新配置重载。
         if before.pipeline.audio_subtitle.provider != settings.pipeline.audio_subtitle.provider
             || before.pipeline.audio_subtitle.local_model_dir
                 != settings.pipeline.audio_subtitle.local_model_dir
+            || before.pipeline.audio_subtitle.x_asr_hotwords
+                != settings.pipeline.audio_subtitle.x_asr_hotwords
         {
             locked(&self.local_models).clear();
             locked(&self.room_subtitles).clear();
@@ -4130,7 +4190,7 @@ impl RecorderRuntime {
             cfg.local_model_dir = local_model_dir.clone();
             cfg.ffmpeg_path = ffmpeg_path.clone();
             let started = Instant::now();
-            let result = load_local_model(self, &cfg).await;
+            let result = load_local_model(self, &cfg, None).await;
             let latency_ms = started.elapsed().as_millis() as u64;
             return match result {
                 Ok(local) => {
@@ -4144,15 +4204,22 @@ impl RecorderRuntime {
                             latency_ms,
                         }
                     } else {
-                        let mode = if local.is_streaming() {
+                        let mode = if local.is_nano {
+                            "连续(Nano)"
+                        } else if local.is_streaming() {
                             "流式"
                         } else {
                             "离线"
                         };
+                        let hotword_note = if local_asr::x_asr::is_model_dir(&local.model_dir) {
+                            format!("，自定义热词 {} 个", cfg.x_asr_hotwords.len())
+                        } else {
+                            String::new()
+                        };
                         PipelineTestOutcome {
                             ok: true,
                             message: format!(
-                                "本地 ASR 模型加载成功（{} · {mode}，目录 {local_model_dir}）",
+                                "本地 ASR 模型加载成功（{} · {mode}{hotword_note}，目录 {local_model_dir}）",
                                 local.kind.as_str()
                             ),
                             latency_ms,
@@ -4276,6 +4343,65 @@ impl RecorderRuntime {
                 format!("AI 对话接口连接失败：{}", probe.message)
             },
             latency_ms: probe.latency_ms,
+        }
+    }
+
+    /// 用当前表单配置（未填字段沿用已保存值）拉取 AI 服务提供的对话模型列表。
+    pub async fn fetch_ai_models(&self, request: PipelineAiModelsRequest) -> PipelineModelsOutcome {
+        let saved = self.settings().pipeline.ai_analysis;
+        let base_url = non_empty(&request.base_url)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.base_url.trim().to_string());
+        let model = non_empty(&request.model)
+            .map(str::to_string)
+            .unwrap_or_else(|| saved.model.trim().to_string());
+        let api_key = match non_empty(&request.api_key) {
+            Some(key) => Secret::from_raw(key),
+            None => saved.api_key.clone(),
+        };
+        if base_url.is_empty() {
+            return PipelineModelsOutcome {
+                ok: false,
+                models: Vec::new(),
+                message: "尚未填写 AI 接口地址（Base URL），例如 https://api.openai.com/v1"
+                    .to_string(),
+                latency_ms: 0,
+            };
+        }
+        let endpoint = Endpoint::new(&base_url, &model).with_key(api_key);
+        let client = match OpenAiModelClient::new(endpoint, probe_client_options()) {
+            Ok(client) => client,
+            Err(error) => {
+                return PipelineModelsOutcome {
+                    ok: false,
+                    models: Vec::new(),
+                    message: format!("AI 接口配置无效：{error}"),
+                    latency_ms: 0,
+                };
+            }
+        };
+        let started = Instant::now();
+        match client.fetch_models().await {
+            Ok(models) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let message = if models.is_empty() {
+                    "接口可达，但未返回可用的对话模型".to_string()
+                } else {
+                    format!("已拉取 {} 个可用模型", models.len())
+                };
+                PipelineModelsOutcome {
+                    ok: true,
+                    models,
+                    message,
+                    latency_ms,
+                }
+            }
+            Err(error) => PipelineModelsOutcome {
+                ok: false,
+                models: Vec::new(),
+                message: format!("拉取模型列表失败：{error}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            },
         }
     }
 
@@ -4972,6 +5098,31 @@ impl From<capture::Room> for RoomMetadata {
     }
 }
 
+/// 合并探测到的房间元信息：仅在探测返回非空值时更新对应字段，
+/// 避免 B 站限频降级或部分字段缺失时覆盖库里已有的头像、昵称、封面或公会。
+fn merge_room_metadata(room: &mut ManagedRoom, metadata: RoomMetadata) {
+    let keep = |slot: &mut Option<String>, incoming: Option<String>| {
+        if let Some(value) = incoming.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            *slot = Some(value);
+        }
+    };
+    keep(&mut room.streamer_uid, metadata.streamer_uid);
+    keep(&mut room.streamer_name, metadata.streamer_name);
+    keep(&mut room.title, metadata.title);
+    keep(&mut room.avatar_url, metadata.avatar_url);
+    keep(&mut room.cover_url, metadata.cover_url);
+    if let Some(guild) = metadata.guild {
+        match guild
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(value) => room.guild = Some(Some(value)),
+            None if room.guild.is_none() => room.guild = Some(None),
+            None => {}
+        }
+    }
+}
+
 /// 三态可选字段：字段缺省 = 不动，`null` = 恢复默认，`true`/`false` = 单独指定。
 ///
 /// serde 默认把 `null` 读成外层 `None`，和「字段没出现」分不开，所以要用这个。
@@ -5209,7 +5360,7 @@ mod tests {
         let root = crate::singing::bundled_models().context("missing model package")?;
         let config = rt.settings().pipeline.audio_subtitle;
         assert!(config.enabled && config.detect_songs);
-        let model = load_local_model(&rt, &config)
+        let model = load_local_model(&rt, &config, Some(&live.streamer_name))
             .await
             .map_err(|err| anyhow::anyhow!("{err:?}"))?;
         let request = asr::PcmStreamRequest::new(
@@ -5221,8 +5372,9 @@ mod tests {
         );
         let mut stream = asr::start_pcm_channels(&request, true).await?;
         let start_ms = live.live_start_ms + 15000;
+        let ced_dir = crate::singing::bundled_ced_dir(Some(&model.model_dir));
         let mut recognizer = model
-            .start_stream(start_ms, "zh")
+            .start_stream(start_ms, Some(live.room_id), "zh", ced_dir.as_deref())
             .map_err(anyhow::Error::msg)?;
         let mut feed = start_song_feed(rt.store.clone(), live.clone(), root, start_ms);
         let mut segments = Vec::new();
@@ -5232,7 +5384,7 @@ mod tests {
                 segments.push(SubtitleSegment::new(seg.start_ms, seg.end_ms, seg.text));
             }
         }
-        if let Some(seg) = recognizer.finish() {
+        for seg in recognizer.finish() {
             feed.subtitle(&seg);
             segments.push(SubtitleSegment::new(seg.start_ms, seg.end_ms, seg.text));
         }
@@ -6293,6 +6445,79 @@ mod tests {
         assert_eq!(
             view.pipeline.audio_subtitle.local_model_dir,
             "D:/models/sherpa-onnx-zh"
+        );
+    }
+
+    #[test]
+    fn merge_room_metadata_preserves_existing_values_on_partial_refresh() {
+        let mut room = ManagedRoom {
+            room_id: 100,
+            source: room_source::LOCAL.to_string(),
+            enabled: true,
+            remark: None,
+            streamer_uid: Some("42".to_string()),
+            streamer_name: Some("旧昵称".to_string()),
+            title: Some("旧标题".to_string()),
+            avatar_url: Some("https://i0.hdslb.com/old-avatar.jpg".to_string()),
+            cover_url: Some("https://i0.hdslb.com/old-cover.jpg".to_string()),
+            guild: Some(Some("旧公会".to_string())),
+            audio_subtitle_enabled: None,
+            ai_analysis_enabled: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        merge_room_metadata(
+            &mut room,
+            RoomMetadata {
+                streamer_uid: None,
+                streamer_name: Some("   ".to_string()),
+                title: Some("新标题".to_string()),
+                avatar_url: Some(String::new()),
+                cover_url: None,
+                guild: Some(None),
+            },
+        );
+        assert_eq!(room.streamer_uid.as_deref(), Some("42"));
+        assert_eq!(room.streamer_name.as_deref(), Some("旧昵称"));
+        assert_eq!(room.title.as_deref(), Some("新标题"));
+        assert_eq!(
+            room.avatar_url.as_deref(),
+            Some("https://i0.hdslb.com/old-avatar.jpg")
+        );
+        assert_eq!(
+            room.cover_url.as_deref(),
+            Some("https://i0.hdslb.com/old-cover.jpg")
+        );
+        assert_eq!(
+            room.guild.as_ref().and_then(|g| g.as_deref()),
+            Some("旧公会")
+        );
+
+        merge_room_metadata(
+            &mut room,
+            RoomMetadata {
+                streamer_uid: Some("99".to_string()),
+                streamer_name: Some("新昵称".to_string()),
+                title: None,
+                avatar_url: Some("https://i0.hdslb.com/new-avatar.jpg".to_string()),
+                cover_url: Some("https://i0.hdslb.com/new-cover.jpg".to_string()),
+                guild: Some(Some("新公会".to_string())),
+            },
+        );
+        assert_eq!(room.streamer_uid.as_deref(), Some("99"));
+        assert_eq!(room.streamer_name.as_deref(), Some("新昵称"));
+        assert_eq!(room.title.as_deref(), Some("新标题"));
+        assert_eq!(
+            room.avatar_url.as_deref(),
+            Some("https://i0.hdslb.com/new-avatar.jpg")
+        );
+        assert_eq!(
+            room.cover_url.as_deref(),
+            Some("https://i0.hdslb.com/new-cover.jpg")
+        );
+        assert_eq!(
+            room.guild.as_ref().and_then(|g| g.as_deref()),
+            Some("新公会")
         );
     }
 }

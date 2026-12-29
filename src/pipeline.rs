@@ -142,6 +142,8 @@ pub struct AudioSubtitleConfig {
     pub model: String,
     /// 本地 sherpa-onnx 模型目录（provider = local_sherpa 时使用）。
     pub local_model_dir: String,
+    /// X-ASR 自定义中文热词（仅对 X-ASR 模型生效）。
+    pub x_asr_hotwords: Vec<String>,
     /// 音频语言提示，例如 `zh`。
     pub language: String,
     /// 送转写的分片时长（秒）。
@@ -164,6 +166,7 @@ impl Default for AudioSubtitleConfig {
             api_key: Secret::default(),
             model: "whisper-1".to_string(),
             local_model_dir: String::new(),
+            x_asr_hotwords: Vec::new(),
             language: "zh".to_string(),
             chunk_secs: 60,
             skip_silence: true,
@@ -250,6 +253,17 @@ impl AudioSubtitleConfig {
         let language = self.language.trim();
         if language.is_empty() || language.chars().count() > 16 {
             return Err("language 不能为空，且不能超过 16 个字符".to_string());
+        }
+        if self.x_asr_hotwords.len() > 200 {
+            return Err("x_asr_hotwords 最多支持 200 个热词".to_string());
+        }
+        for word in &self.x_asr_hotwords {
+            let trimmed = word.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 32 {
+                return Err(format!(
+                    "x_asr_hotwords 中存在无效热词：{word:?}（长度需在 1–32 个字符之间）"
+                ));
+            }
         }
         if self.enabled {
             if self.provider == PROVIDER_LOCAL_SHERPA {
@@ -386,6 +400,8 @@ pub struct StoredAudioSubtitle {
     pub model: String,
     #[serde(default)]
     pub local_model_dir: String,
+    #[serde(default)]
+    pub x_asr_hotwords: Vec<String>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_chunk_secs")]
@@ -459,6 +475,7 @@ impl From<AudioSubtitleConfig> for StoredAudioSubtitle {
             api_key: config.api_key.expose().map(str::to_string),
             model: config.model,
             local_model_dir: config.local_model_dir,
+            x_asr_hotwords: config.x_asr_hotwords,
             language: config.language,
             chunk_secs: config.chunk_secs,
             skip_silence: config.skip_silence,
@@ -478,6 +495,7 @@ impl From<StoredAudioSubtitle> for AudioSubtitleConfig {
             api_key: Secret::new(stored.api_key),
             model: stored.model,
             local_model_dir: stored.local_model_dir,
+            x_asr_hotwords: stored.x_asr_hotwords,
             language: stored.language,
             chunk_secs: stored.chunk_secs,
             skip_silence: stored.skip_silence,

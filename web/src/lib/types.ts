@@ -119,6 +119,7 @@ export interface AudioSubtitleSettings {
   api_key_configured: boolean;
   model: string;
   local_model_dir: string;
+  x_asr_hotwords?: string[];
   language: string;
   chunk_secs: number;
   skip_silence: boolean;
@@ -344,6 +345,20 @@ export interface PipelineTestAiRequest {
   base_url?: string;
   api_key?: string;
   model?: string;
+}
+
+/** `POST /api/v1/pipeline/ai-models` 的请求体与响应。 */
+export interface PipelineAiModelsRequest {
+  base_url?: string;
+  api_key?: string;
+  model?: string;
+}
+
+export interface PipelineAiModelsResponse {
+  ok: boolean;
+  models: string[];
+  message: string;
+  latency_ms: number;
 }
 
 export interface LogEntry {

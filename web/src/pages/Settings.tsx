@@ -82,7 +82,7 @@ const PROVIDERS: ReadonlyArray<{ value: string; label: string; hint: string }> =
   {
     value: 'local_sherpa',
     label: '本地模型（sherpa-onnx）',
-    hint: '进程内加载 DeskRadio 同款模型目录，无需外部服务或 API Key。流式模型自动连续实时识别，离线模型按分片识别。',
+    hint: '进程内加载 DeskRadio 同款模型目录，无需外部服务或 API Key。流式模型与带 VAD 的 FunASR-Nano 均支持连续实时识别与唱歌切句，其余离线模型按分片识别。',
   },
 ];
 
@@ -106,6 +106,7 @@ const FIELD_ID = {
   asr_api_key: 'set-asr-api-key',
   asr_model: 'set-asr-model',
   asr_local_model_dir: 'set-asr-local-model-dir',
+  asr_x_asr_hotwords: 'set-asr-x-asr-hotwords',
   asr_language: 'set-asr-language',
   asr_chunk_secs: 'set-asr-chunk-secs',
   asr_max_minutes: 'set-asr-max-minutes',
@@ -133,6 +134,7 @@ interface AsrForm {
   clear_api_key: boolean;
   model: string;
   local_model_dir: string;
+  x_asr_hotwords: string;
   language: string;
   chunk_secs: string;
   skip_silence: boolean;
@@ -173,6 +175,7 @@ const DEFAULT_ASR: AudioSubtitleSettings = {
   api_key_configured: false,
   model: 'whisper-1',
   local_model_dir: '',
+  x_asr_hotwords: [],
   language: 'zh',
   chunk_secs: 60,
   skip_silence: true,
@@ -191,6 +194,19 @@ const DEFAULT_AI: AiAnalysisSettings = {
   analysis_interval_secs: 300,
   analysis_min_danmaku: 100,
 };
+
+function parseHotwords(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\r\n,，]+/)) {
+    const word = part.trim();
+    if (word && !seen.has(word)) {
+      seen.add(word);
+      result.push(word);
+    }
+  }
+  return result;
+}
 
 function toForm(settings: SettingsResponse): FormState {
   const asr = settings.pipeline?.audio_subtitle ?? DEFAULT_ASR;
@@ -211,6 +227,7 @@ function toForm(settings: SettingsResponse): FormState {
       clear_api_key: false,
       model: asr.model,
       local_model_dir: asr.local_model_dir ?? '',
+      x_asr_hotwords: (asr.x_asr_hotwords ?? []).join('\n'),
       language: asr.language,
       chunk_secs: String(asr.chunk_secs),
       skip_silence: asr.skip_silence,
@@ -254,6 +271,7 @@ function snapshot(form: FormState): string {
       clear_api_key: form.asr.clear_api_key,
       model: form.asr.model.trim(),
       local_model_dir: form.asr.local_model_dir.trim(),
+      x_asr_hotwords: parseHotwords(form.asr.x_asr_hotwords),
       language: form.asr.language.trim(),
       chunk_secs: form.asr.chunk_secs.trim(),
       skip_silence: form.asr.skip_silence,
@@ -317,10 +335,13 @@ function validate(form: FormState): Validated {
   const asrBaseUrl = asr.base_url.trim();
   const asrModel = asr.model.trim();
   const asrLocalModelDir = asr.local_model_dir.trim();
+  const asrHotwords = parseHotwords(asr.x_asr_hotwords);
   const asrIsLocalModel = asr.provider === 'local_sherpa';
   const language = asr.language.trim();
   const ffmpegPath = asr.ffmpeg_path.trim();
   if (asr.enabled && asrIsLocalModel && !asrLocalModelDir) errors.asr_local_model_dir = '使用本地模型需要填写本地模型目录';
+  if (asrHotwords.length > 200) errors.asr_x_asr_hotwords = '自定义热词最多支持 200 个';
+  else if (asrHotwords.some((w) => [...w].length > 32)) errors.asr_x_asr_hotwords = '单个热词长度不能超过 32 个字符';
   if (asr.enabled && !asrIsLocalModel && !isHttpUrl(asrBaseUrl)) errors.asr_base_url = '启用音频字幕识别需要填写 http(s) 开头的 Base URL';
   if (asr.enabled && !asrIsLocalModel && !asrModel) errors.asr_model = '启用音频字幕识别需要填写模型名';
   if (!language || [...language].length > 16) errors.asr_language = '语言不能为空，且不能超过 16 个字符';
@@ -365,6 +386,7 @@ function validate(form: FormState): Validated {
               base_url: asrBaseUrl,
               model: asrModel,
               local_model_dir: asrLocalModelDir,
+              x_asr_hotwords: asrHotwords,
               language,
               chunk_secs: chunkSecs,
               skip_silence: asr.skip_silence,
@@ -469,6 +491,10 @@ export default function Settings({ refreshToken, health }: PageProps) {
   const [testResults, setTestResults] = useState<Record<TestKind, TestResultState | null>>({ asr: null, ai: null });
   const testSeq = useRef(0);
   const languageListId = useId();
+  const aiModelListId = useId();
+  const [aiModels, setAiModels] = useState<string[]>([]);
+  const [aiModelsBusy, setAiModelsBusy] = useState(false);
+  const [aiModelsHint, setAiModelsHint] = useState<{ ok: boolean; text: string } | null>(null);
   // 版本与自动更新：状态从 /api/v1/update 轮询；自动更新开关单独保存，不影响表单里未保存的修改。
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
   const [updateBusy, setUpdateBusy] = useState<'check' | 'apply' | null>(null);
@@ -799,6 +825,39 @@ export default function Settings({ refreshToken, health }: PageProps) {
       toast.error(`${name} 连接失败：${text}`);
     } finally {
       setPipelineBusy(null);
+    }
+  }
+
+  async function loadAiModels(): Promise<void> {
+    if (!form || aiModelsBusy) return;
+    const baseUrl = form.ai.base_url.trim();
+    if (baseUrl && !isHttpUrl(baseUrl)) {
+      const text = 'Base URL 必须是 http:// 或 https:// 开头的完整地址';
+      setErrors((prev) => ({ ...prev, ai_base_url: text }));
+      document.getElementById(FIELD_ID.ai_base_url)?.focus();
+      setAiModelsHint({ ok: false, text });
+      toast.error(`拉取模型列表失败：${text}`);
+      return;
+    }
+    setAiModelsBusy(true);
+    setAiModelsHint(null);
+    try {
+      const result = await api.pipeline.fetchAiModels({
+        base_url: filled(form.ai.base_url),
+        api_key: filled(form.ai.api_key),
+        model: filled(form.ai.model),
+      });
+      setAiModels(result.ok ? result.models : []);
+      setAiModelsHint({ ok: result.ok, text: result.message });
+      if (result.ok) toast.success(`${result.message}（${formatLatency(result.latency_ms)}）`);
+      else toast.error(result.message || '拉取模型列表失败');
+    } catch (error) {
+      const text = errorMessage(error);
+      setAiModels([]);
+      setAiModelsHint({ ok: false, text });
+      toast.error(`拉取模型列表失败：${text}`);
+    } finally {
+      setAiModelsBusy(false);
     }
   }
 
@@ -1301,8 +1360,30 @@ export default function Settings({ refreshToken, health }: PageProps) {
                     placeholder="...\\models\\stt\\sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30"
                     autoComplete="off"
                     error={errors.asr_local_model_dir}
-                    hint="内置模型可直接使用，也可以选择其他 sherpa-onnx 模型目录。歌曲识别需要流式模型。"
+                    hint="内置模型可直接使用，也可以选择其他 sherpa-onnx 模型目录。流式模型与带 VAD 的 FunASR-Nano 支持连续识别与歌曲切句。"
                   />
+                  <div className="field">
+                    <label className="field__label" htmlFor={FIELD_ID.asr_x_asr_hotwords}>
+                      X-ASR 自定义热词（可选）
+                    </label>
+                    <textarea
+                      id={FIELD_ID.asr_x_asr_hotwords}
+                      className="textarea"
+                      rows={3}
+                      value={form.asr.x_asr_hotwords}
+                      onChange={(event) => {
+                        updateAsr('x_asr_hotwords', event.target.value);
+                        clearError('asr_x_asr_hotwords');
+                      }}
+                      placeholder={'例如：\n歌回\n新衣回'}
+                      aria-invalid={errors.asr_x_asr_hotwords ? 'true' : undefined}
+                    />
+                    {errors.asr_x_asr_hotwords ? (
+                      <p className="field__error">{errors.asr_x_asr_hotwords}</p>
+                    ) : (
+                      <p className="field__hint">每行或逗号分隔一个 2–10 字中文词，仅对 X-ASR 模型生效；内置直播词与主播昵称会自动加载。</p>
+                    )}
+                  </div>
                   </>
                 ) : (
                   <>
@@ -1471,7 +1552,7 @@ export default function Settings({ refreshToken, health }: PageProps) {
                   placeholder="https://api.openai.com/v1"
                   autoComplete="url"
                   error={errors.ai_base_url}
-                  hint="OpenAI 兼容的对话补全接口（/chat/completions）。"
+                  hint="OpenAI 兼容的对话补全接口，支持填 /v1 基地址或完整 /chat/completions 地址。"
                 />
                 <SecretField
                   id={FIELD_ID.ai_api_key}
@@ -1498,8 +1579,63 @@ export default function Settings({ refreshToken, health }: PageProps) {
                     clearError('ai_model');
                   }}
                   placeholder="gpt-4o-mini"
+                  list={aiModels.length > 0 ? aiModelListId : undefined}
                   error={errors.ai_model}
+                  datalist={
+                    aiModels.length > 0 ? (
+                      <datalist id={aiModelListId}>
+                        {aiModels.map((id) => (
+                          <option key={id} value={id} />
+                        ))}
+                      </datalist>
+                    ) : undefined
+                  }
                 />
+                <div className="pipeline-test">
+                  <Button
+                    size="sm"
+                    icon={<IconRefresh size={14} />}
+                    loading={aiModelsBusy}
+                    disabled={aiModelsBusy}
+                    onClick={() => void loadAiModels()}
+                    title="用当前填写的 Base URL 与 API Key 拉取服务支持的对话模型列表"
+                  >
+                    拉取模型列表
+                  </Button>
+                  {aiModelsHint && (
+                    <span className={cn('field__hint', !aiModelsHint.ok && 'text-danger')}>
+                      {aiModelsHint.text}
+                    </span>
+                  )}
+                </div>
+                {aiModels.length > 0 && (
+                  <div className="field">
+                    <label className="field__label" htmlFor="set-ai-model-picker">
+                      快速选择已拉取的模型（{aiModels.length}）
+                    </label>
+                    <div className="select-wrap">
+                      <select
+                        id="set-ai-model-picker"
+                        className="input select"
+                        value={aiModels.includes(form.ai.model.trim()) ? form.ai.model.trim() : ''}
+                        onChange={(event) => {
+                          if (event.target.value) {
+                            updateAi('model', event.target.value);
+                            clearError('ai_model');
+                          }
+                        }}
+                      >
+                        <option value="">请选择或直接在上方输入…</option>
+                        {aiModels.map((id) => (
+                          <option key={id} value={id}>
+                            {id}
+                          </option>
+                        ))}
+                      </select>
+                      <IconChevronDown size={14} className="select-wrap__arrow" />
+                    </div>
+                  </div>
+                )}
                 <SwitchRow
                   label="联合弹幕上下文"
                   description="把弹幕作为上下文连同字幕一起送给模型，总结更贴近现场气氛，Token 消耗更高。"

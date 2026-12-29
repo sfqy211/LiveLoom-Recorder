@@ -280,8 +280,22 @@ impl Endpoint {
     }
 
     /// `{base_url}{path}`，`path` 以 `/` 开头。
+    /// 若 `base_url` 已是完整的 `/chat/completions` 地址，不再重复拼接。
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
+        if path == CHAT_PATH && self.base_url.ends_with(CHAT_PATH) {
+            self.base_url.clone()
+        } else {
+            format!("{}{}", self.base_url, path)
+        }
+    }
+
+    /// 是否为 OpenCode 系接口（需要 `x-opencode-session` 请求头）。
+    pub fn is_opencode_target(&self) -> bool {
+        let lower_url = self.base_url.trim().to_ascii_lowercase();
+        let lower_model = self.model.trim().to_ascii_lowercase();
+        lower_url.contains("opencode.ai")
+            || lower_model.starts_with("opencode-go/")
+            || lower_model.starts_with("opencode/")
     }
 
     /// 给人看的地址：不带查询串和片段（那里可能夹着 key）。
@@ -1085,6 +1099,82 @@ impl OpenAiModelClient {
         ))
     }
 
+    /// 构造模型列表端点候选：base 已带版本段时拼 `/models`，否则优先 `/v1/models`；
+    /// 兼容 Anthropic 子路径与 `/chat/completions` 全路径。保持顺序去重。
+    pub async fn fetch_models(&self) -> Result<Vec<String>, ModelError> {
+        self.endpoint.validate(Call::Models)?;
+        let candidates = build_models_url_candidates(&self.endpoint.base_url);
+        if candidates.is_empty() {
+            return Err(ModelError::new(
+                ModelErrorKind::BadRequest,
+                Call::Models,
+                "尚未填写接口地址（Base URL）".to_string(),
+            ));
+        }
+        let timeout = self.options.chat_timeout;
+        let mut last_error: Option<ModelError> = None;
+        for url in &candidates {
+            let mut request = self.http.get(url).timeout(timeout);
+            if let Some(key) = self.endpoint.api_key.expose() {
+                request = request.bearer_auth(key);
+            }
+            if self.endpoint.is_opencode_target() {
+                request = request.header("x-opencode-session", "liveloom-recorder-models");
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(ModelError::from_transport(
+                        Call::Models,
+                        &self.endpoint,
+                        timeout,
+                        &error,
+                    ));
+                }
+            };
+            let status = response.status();
+            let retry_after = retry_after(response.headers());
+            let limit = if status.is_success() {
+                self.options.max_response_bytes
+            } else {
+                MAX_ERROR_RESPONSE_BYTES
+            };
+            let body = read_bounded(
+                response,
+                Call::Models,
+                &self.endpoint,
+                timeout,
+                limit,
+                !status.is_success(),
+            )
+            .await?;
+            if status.is_success() {
+                let payload: Value = serde_json::from_str(&body).map_err(|_| {
+                    ModelError::bad_response(Call::Models, "不是合法的 JSON", &body)
+                })?;
+                return Ok(parse_model_ids(&payload));
+            }
+            let error = ModelError::from_status(
+                Call::Models,
+                &self.endpoint,
+                status,
+                retry_after,
+                &body,
+            );
+            last_error = Some(error);
+            if status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED {
+                break;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ModelError::new(
+                ModelErrorKind::NotFound,
+                Call::Models,
+                "未找到可用的模型列表接口".to_string(),
+            )
+        }))
+    }
+
     /// 发请求并按规则重试，返回 2xx 的响应体。
     ///
     /// `build` 每次重试都会重新调用：请求体不能复用，得重新拼。
@@ -1102,6 +1192,17 @@ impl OpenAiModelClient {
             // 只在配了 key 时带 Authorization：本地服务常不带。
             if let Some(key) = self.endpoint.api_key.expose() {
                 request = request.bearer_auth(key);
+            }
+            if self.endpoint.is_opencode_target() {
+                let session_id = if call == Call::Models {
+                    "liveloom-recorder-models".to_string()
+                } else {
+                    static OPENCODE_SESSION_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let seq = OPENCODE_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+                    format!("liveloom-recorder-{seq}")
+                };
+                request = request.header("x-opencode-session", session_id);
             }
             let (error, retry_after) = match request.send().await {
                 Ok(response) => {
@@ -1243,6 +1344,128 @@ async fn read_bounded(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+const NON_CHAT_ENDPOINT_TYPES: &[&str] =
+    &["image-generation", "openai-video", "embeddings", "jina-rerank"];
+const NON_CHAT_MODEL_TYPES: &[&str] = &[
+    "image",
+    "image-generation",
+    "embedding",
+    "embeddings",
+    "rerank",
+    "video",
+    "audio",
+    "moderation",
+];
+
+fn strip_compat_suffix(base_url: &str) -> Option<&str> {
+    const SUFFIXES: &[&str] = &[
+        "/api/claudecode",
+        "/api/anthropic",
+        "/apps/anthropic",
+        "/api/coding",
+        "/claudecode",
+        "/anthropic",
+        "/step_plan",
+        "/coding",
+        "/claude",
+    ];
+    SUFFIXES.iter().find_map(|suffix| base_url.strip_suffix(*suffix))
+}
+
+/// 构造模型列表端点候选：base 已带版本段时拼 `/models`，否则优先 `/v1/models`；
+/// 兼容 Anthropic 子路径与 `/chat/completions` 全路径。保持顺序去重。
+pub fn build_models_url_candidates(base_url: &str) -> Vec<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    let base = trimmed
+        .strip_suffix("/chat/completions")
+        .unwrap_or(trimmed);
+    let last_segment = base.rsplit('/').next().unwrap_or("");
+    let is_version = last_segment
+        .strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    if is_version {
+        candidates.push(format!("{base}/models"));
+        if !base.ends_with("/v1") {
+            candidates.push(format!("{base}/v1/models"));
+        }
+    } else {
+        candidates.push(format!("{base}/v1/models"));
+        candidates.push(format!("{base}/models"));
+    }
+
+    if let Some(root) = strip_compat_suffix(base) {
+        let root = root.trim_end_matches('/');
+        if !root.is_empty() && root.contains("://") {
+            candidates.push(format!("{root}/v1/models"));
+            candidates.push(format!("{root}/models"));
+        }
+    }
+
+    let mut unique = Vec::with_capacity(candidates.len());
+    for url in candidates {
+        if !unique.contains(&url) {
+            unique.push(url);
+        }
+    }
+    unique
+}
+
+fn is_non_chat_model_entry(entry: &Value) -> bool {
+    if let Some(types) = entry.get("supported_endpoint_types").and_then(Value::as_array) {
+        if let Some(first) = types.first().and_then(Value::as_str) {
+            if NON_CHAT_ENDPOINT_TYPES.contains(&first) {
+                return true;
+            }
+        }
+    }
+    if let Some(kind) = entry.get("type").and_then(Value::as_str) {
+        let kind = kind.trim().to_ascii_lowercase();
+        if NON_CHAT_MODEL_TYPES.contains(&kind.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从 `/models` 响应体中提取可用的对话模型 ID（兼容 `data[]` 与 `models[]`），去重并排序。
+pub fn parse_model_ids(payload: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: Option<&str>| {
+        if let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) {
+            let id = id.strip_prefix("models/").unwrap_or(id);
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_string());
+            }
+        }
+    };
+    if let Some(data) = payload.get("data").and_then(Value::as_array) {
+        for entry in data {
+            if is_non_chat_model_entry(entry) {
+                continue;
+            }
+            push(entry.get("id").and_then(Value::as_str));
+        }
+    }
+    if let Some(models) = payload.get("models").and_then(Value::as_array) {
+        for entry in models {
+            if let Some(id) = entry
+                .get("slug")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("id").and_then(Value::as_str))
+                .or_else(|| entry.get("name").and_then(Value::as_str))
+            {
+                push(Some(id));
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
 /// 解析转写服务的 2xx 响应体。
 ///
 /// 两种形态都认：`verbose_json` 的 `segments[]`（带分句时间戳），以及只有
@@ -1291,9 +1514,8 @@ pub fn parse_transcription(
     };
     let text_of = |text: &Option<String>| {
         text.as_deref()
-            .map(str::trim)
+            .map(crate::local_asr::sanitize_asr_text)
             .filter(|text| !text.is_empty())
-            .map(str::to_string)
     };
     let (segments, text, segmented) = match parsed.segments {
         Some(raw_segments) => {
@@ -1341,15 +1563,16 @@ pub fn parse_transcription(
             (segments, text, true)
         }
         // 没有分句时间戳：整块文字记成一条覆盖整个窗口的字幕。
+        // 若响应包含 `text` 但剥离控制标签后为空（如 `{"text":"<|nospeech|>"}`），返回空结果。
         None => {
-            let text = text_of(&parsed.text);
-            if text.is_none() {
+            if parsed.text.is_none() {
                 return Err(ModelError::bad_response(
                     Call::Transcription,
                     "没有 text 也没有 segments",
                     response_json,
                 ));
             }
+            let text = text_of(&parsed.text);
             let mut segments = Vec::new();
             if let Some(text) = &text {
                 let mut segment = SubtitleSegment::new(chunk_start_ms, chunk_end_ms, text.clone());
@@ -2733,5 +2956,126 @@ mod tests {
         assert!(joined.contains("-f f32le"));
         assert!(joined.contains("pipe:1"));
         assert!(!joined.contains("silencedetect"));
+    }
+
+    #[test]
+    fn parse_transcription_sanitizes_control_tags_and_drops_empty_text() {
+        let empty = parse_transcription(r#"{"text":"<|nospeech|>"}"#, "zh", 1_000, 5_000).unwrap();
+        assert!(empty.segments.is_empty());
+        assert_eq!(empty.text, "");
+
+        let cleaned =
+            parse_transcription(r#"{"text":"<|zh|><|NEUTRAL|>你好 <|BGM|> 世界"}"#, "zh", 1_000, 5_000)
+                .unwrap();
+        assert_eq!(cleaned.text, "你好 世界");
+        assert_eq!(cleaned.segments.len(), 1);
+        assert_eq!(cleaned.segments[0].text, "你好 世界");
+    }
+
+    #[test]
+    fn endpoint_url_does_not_duplicate_chat_completions() {
+        let ep = Endpoint::new("https://api.openai.com/v1/chat/completions/", "gpt-4o-mini");
+        assert_eq!(ep.url(CHAT_PATH), "https://api.openai.com/v1/chat/completions");
+        let ep2 = Endpoint::new("https://api.openai.com/v1", "gpt-4o-mini");
+        assert_eq!(ep2.url(CHAT_PATH), "https://api.openai.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn build_models_url_candidates_covers_common_shapes() {
+        assert_eq!(
+            build_models_url_candidates("https://api.openai.com/v1"),
+            vec!["https://api.openai.com/v1/models".to_string()]
+        );
+        assert_eq!(
+            build_models_url_candidates("https://api.openai.com/v1/chat/completions"),
+            vec!["https://api.openai.com/v1/models".to_string()]
+        );
+        assert_eq!(
+            build_models_url_candidates("https://api.example.com"),
+            vec![
+                "https://api.example.com/v1/models".to_string(),
+                "https://api.example.com/models".to_string(),
+            ]
+        );
+        assert_eq!(
+            build_models_url_candidates("https://open.bigmodel.cn/api/coding/paas/v4"),
+            vec![
+                "https://open.bigmodel.cn/api/coding/paas/v4/models".to_string(),
+                "https://open.bigmodel.cn/api/coding/paas/v4/v1/models".to_string(),
+            ]
+        );
+        assert_eq!(
+            build_models_url_candidates("https://example.com/api/anthropic"),
+            vec![
+                "https://example.com/api/anthropic/v1/models".to_string(),
+                "https://example.com/api/anthropic/models".to_string(),
+                "https://example.com/v1/models".to_string(),
+                "https://example.com/models".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_model_ids_filters_non_chat_and_dedups_sorted() {
+        let payload = json!({
+            "data": [
+                {"id": "gpt-4o-mini"},
+                {"id": "models/gemini-2.5-flash"},
+                {"id": "text-embedding-3-small", "type": "embedding"},
+                {"id": "flux-1", "supported_endpoint_types": ["image-generation"]},
+                {"id": "gpt-4o-mini"}
+            ],
+            "models": [
+                {"slug": "claude-sonnet-4"},
+                {"name": "models/deepseek-chat"}
+            ]
+        });
+        assert_eq!(
+            parse_model_ids(&payload),
+            vec![
+                "claude-sonnet-4",
+                "deepseek-chat",
+                "gemini-2.5-flash",
+                "gpt-4o-mini",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_models_falls_back_on_404_and_sends_opencode_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                seen.push((first_line.clone(), req.to_ascii_lowercase()));
+                if first_line.starts_with("GET /v1/models ") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let body = r#"{"data":[{"id":"opencode-go/model-a"},{"id":"opencode-go/model-b"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+            seen
+        });
+        let ep = Endpoint::new(format!("http://{addr}"), "opencode-go/test");
+        let client = OpenAiModelClient::new(ep, ClientOptions::default()).unwrap();
+        let models = client.fetch_models().await.unwrap();
+        assert_eq!(models, vec!["opencode-go/model-a", "opencode-go/model-b"]);
+        let seen = server.join().unwrap();
+        assert!(seen[0].0.starts_with("GET /v1/models "));
+        assert!(seen[1].0.starts_with("GET /models "));
+        assert!(seen[0].1.contains("x-opencode-session: liveloom-recorder-models"));
     }
 }
